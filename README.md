@@ -1,6 +1,9 @@
 <!-- 檔案用途：公開專案入口、效能基準與快速開始；所在層：根目錄；主要關聯：README.zh-TW.md、TECHNICAL.md、plugin.json。 -->
 # AGY Session Radar
 
+[![CI](https://github.com/sunpochin/agy-session-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sunpochin/agy-session-radar/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Sub-second deterministic discovery, safety-gated parallel resume, and `O(1)` auto-archiving for multi-window Antigravity sessions.**
 
 [繁體中文](README.zh-TW.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md)

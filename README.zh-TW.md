@@ -1,6 +1,9 @@
 <!-- 檔案用途：繁體中文專案說明、ELI5 解說與快速開始；所在層：根目錄；主要關聯：README.md、TECHNICAL.md。 -->
 # AGY Session Radar
 
+[![CI](https://github.com/sunpochin/agy-session-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/sunpochin/agy-session-radar/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **以亞秒級確定性狀態機掃描、安全閘門平行續跑與 `O(1)` 背景自動封存，徹底消除 Antigravity 多視窗對話清查的 Token 暴衝與側邊欄堆積。**
 
 [English](README.md) · [技術架構文件](TECHNICAL.md) · [Skill 規格](skills/resume-paused/SKILL.md)
