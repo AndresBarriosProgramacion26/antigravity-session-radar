@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""
+檔案用途：驗證 resume_paused.py 的交棒鏈去重、六態確定性分類、安全閘門保護與無 Compaction Guard 降級能力。
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+SCRIPT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+sys.path.insert(0, SCRIPT_DIR)
+
+import resume_paused as rp  # noqa: E402
+
+
+def _write_transcript(brain_root: str, cid: str, events: list) -> None:
+    log_dir = os.path.join(brain_root, cid, ".system_generated", "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    tf = os.path.join(log_dir, "transcript.jsonl")
+    with open(tf, "w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+
+class ResumePausedTests(unittest.TestCase):
+    def test_loopback_validation_rejects_external_hosts(self) -> None:
+        self.assertEqual(rp.validate_loopback_url("localhost:5387"), "http://127.0.0.1:5387")
+        self.assertEqual(rp.validate_loopback_url("127.0.0.1:9000"), "http://127.0.0.1:9000")
+        with self.assertRaises(rp.LoopbackRpcError):
+            rp.validate_loopback_url("https://evil.example.com:5387")
+
+    def test_lineage_dedup_and_six_state_classification(self) -> None:
+        now = 1798280000.0
+        iso_recent = "2026-12-26T10:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "config")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(cfg, "projects"), exist_ok=True)
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            os.makedirs(os.path.join(anc, ".bindings"), exist_ok=True)
+
+            with open(os.path.join(cfg, "projects", "p1.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": "proj-1",
+                        "name": "demo-app",
+                        "projectResources": {"resources": [{"folderUri": f"file://{tmp}"}]},
+                    },
+                    f,
+                )
+
+            # old-parent 已交棒給 idle-child，且後續無新使用者輸入 -> 應被淘汰
+            _write_transcript(
+                brain,
+                "old-parent",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T08:00:00Z", "content": "hi"}],
+            )
+            with open(os.path.join(anc, ".relays", "r1.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "source_cid": "old-parent",
+                        "spawned_cid": "idle-child",
+                        "operation_id": "op-1",
+                        "created_at": 1798275000,
+                        "workspace_path": tmp,
+                    },
+                    f,
+                )
+            with open(os.path.join(anc, ".bindings", "b1.json"), "w", encoding="utf-8") as f:
+                json.dump({"operation_id": "op-1", "delivery_state": "pending", "consumed_at": 0}, f)
+
+            # interrupted-mid：最後一步停在 GENERIC 工具輸出，無結尾 PLANNER_RESPONSE
+            _write_transcript(
+                brain,
+                "interrupted-mid",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": iso_recent, "content": "<USER_REQUEST>Fix bug</USER_REQUEST>"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": ""},
+                    {"type": "GENERIC", "status": "DONE", "content": "tool output"},
+                ],
+            )
+
+            # blocked-gate：命中 codex-review/current 閘門
+            _write_transcript(
+                brain,
+                "blocked-gate",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": iso_recent, "content": "merge"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "PR OPEN，待擁有者處理 codex-review/current 後即可合併。"},
+                ],
+            )
+
+            # waiting-user：結尾為選擇題提問
+            _write_transcript(
+                brain,
+                "waiting-user",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": iso_recent, "content": "plan"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成分析，你要直接做嗎？"},
+                ],
+            )
+
+            # clean-done：正常完成交付
+            _write_transcript(
+                brain,
+                "clean-done",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": iso_recent, "content": "ship"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "### Done\n- Finished.\n### Git\n- Pull Request URL: https://example.com/pr/1"},
+                ],
+            )
+
+            convs = [
+                {"id": "old-parent", "metadata": {"projectId": "proj-1"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_recent}},
+                {"id": "idle-child", "metadata": {"projectId": "proj-1"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_recent}},
+                {"id": "interrupted-mid", "metadata": {"projectId": "proj-1"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_recent}},
+                {"id": "blocked-gate", "metadata": {"projectId": "proj-1"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_recent}},
+                {"id": "waiting-user", "metadata": {"projectId": "proj-1"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_recent}},
+                {"id": "clean-done", "metadata": {"projectId": "proj-1"}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_recent}},
+            ]
+
+            items, stats = rp.audit_sessions(
+                caller_cid="caller-self",
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual(stats["superseded_skipped"], 1)
+            by_id = {it.cid: it.category for it in items}
+            self.assertNotIn("old-parent", by_id)
+            self.assertEqual(by_id["idle-child"], "PAUSED_UNSTARTED")
+            self.assertEqual(by_id["interrupted-mid"], "PAUSED_INTERRUPTED")
+            self.assertEqual(by_id["blocked-gate"], "BLOCKED_GATE")
+            self.assertEqual(by_id["waiting-user"], "WAITING_USER")
+            self.assertEqual(by_id["clean-done"], "DONE")
+
+            # 預設自動續跑只應選中 PAUSED_UNSTARTED 與 PAUSED_INTERRUPTED，保護 BLOCKED_GATE 與 WAITING_USER
+            targets = rp.select_targets(items, cid_filters=[], include_waiting=False)
+            self.assertEqual({t.cid for t in targets}, {"idle-child", "interrupted-mid"})
+
+    def test_works_without_compaction_guard_via_native_tags_and_dry_run(self) -> None:
+        now = 1798280000.0
+        iso_old = "2026-12-26T08:00:00Z"
+        iso_new = "2026-12-26T10:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            _write_transcript(
+                brain,
+                "parent-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": iso_old, "content": "task"}],
+            )
+            _write_transcript(
+                brain,
+                "child-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": iso_new, "content": "<USER_REQUEST>Continue task</USER_REQUEST>"}],
+            )
+            convs = [
+                {"id": "parent-1", "metadata": {"createTime": iso_old}, "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_old}},
+                {
+                    "id": "child-1",
+                    "metadata": {"createTime": iso_new, "tags": ["resumed-from:parent-1"]},
+                    "annotations": {"title": "Native Demo"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": iso_new},
+                },
+            ]
+            items, stats = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=os.path.join(tmp, "no-anchors"),
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual(stats["anchor_store"], 0)
+            self.assertEqual(stats["superseded_skipped"], 1)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].cid, "child-1")
+            self.assertEqual(items[0].category, "PAUSED_UNSTARTED")
+
+            dry = rp.resume_single_session(
+                items[0],
+                prompt="Finish it",
+                dry_run=True,
+                cg_scripts_dir=os.path.join(tmp, "no-cg"),
+            )
+            self.assertTrue(dry["ok"])
+            self.assertEqual(dry["via"], "conversation-service")
+
+
+    def test_older_lineage_siblings_and_gated_idle_anchors_are_protected(self) -> None:
+        now = 1798280000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            gate_anchor = os.path.join(tmp, "ln-gate.md")
+            with open(gate_anchor, "w", encoding="utf-8") as f:
+                f.write("## 1. Goal\nx\n\n## 5. Next steps and active files\nUpon owner approval in the new session: merge PR.\n")
+
+            with open(os.path.join(anc, ".relays", "rg.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "source_cid": "p-gate",
+                        "spawned_cid": "c-gate",
+                        "lineage_id": "ln-gate",
+                        "seq": 2,
+                        "anchor_path": gate_anchor,
+                        "created_at": 1798279000,
+                    },
+                    f,
+                )
+
+            _write_transcript(
+                brain,
+                "sib-seq8",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": "go"}],
+            )
+            convs = [
+                {
+                    "id": "sib-seq2-abandoned",
+                    "metadata": {"createTime": "2026-12-26T05:00:00Z", "tags": ["lineage:ln-shared"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T05:00:00Z"},
+                },
+                {
+                    "id": "sib-seq8",
+                    "metadata": {"createTime": "2026-12-26T10:00:00Z", "tags": ["lineage:ln-shared"]},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T10:00:00Z"},
+                },
+                {
+                    "id": "c-gate",
+                    "metadata": {"createTime": "2026-12-26T10:05:00Z", "tags": ["lineage:ln-gate"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T10:05:00Z"},
+                },
+            ]
+            items, stats = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            by_id = {it.cid: it.category for it in items}
+            self.assertNotIn("sib-seq2-abandoned", by_id)
+            self.assertEqual(by_id["sib-seq8"], "RUNNING")
+            self.assertEqual(by_id["c-gate"], "BLOCKED_GATE")
+
+            # 若較早分岔 (seq=6) 正在 RUNNING，但更高序號葉節點 (seq=10) 為 IDLE，兩者皆必須保留不可誤封存 seq=10
+            convs_fork = [
+                {
+                    "id": "fork-seq6-running",
+                    "metadata": {"createTime": "2026-12-26T06:00:00Z", "tags": ["lineage:ln-fork"]},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T10:10:00Z"},
+                },
+                {
+                    "id": "tip-seq10-idle",
+                    "metadata": {"createTime": "2026-12-26T09:00:00Z", "tags": ["lineage:ln-fork"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T09:30:00Z"},
+                },
+                {
+                    "id": "mid-seq4-idle",
+                    "metadata": {"createTime": "2026-12-26T05:00:00Z", "tags": ["lineage:ln-fork"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T05:30:00Z"},
+                },
+            ]
+            _, older = rp.collect_tag_lineage(convs_fork)
+            self.assertEqual(older, {"mid-seq4-idle"})
+
+    def test_find_superseded_skips_running_and_reactivated_and_hook_protojson(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            with open(os.path.join(anc, ".relays", "r1.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "idle-old", "spawned_cid": "active-new", "created_at": 1000}, f)
+            with open(os.path.join(anc, ".relays", "r2.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "running-old", "spawned_cid": "active-new2", "created_at": 1000}, f)
+            with open(os.path.join(anc, ".relays", "r3.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "reactivated-old", "spawned_cid": "active-new3", "created_at": 1000}, f)
+
+            _write_transcript(
+                brain,
+                "reactivated-old",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T10:00:00Z", "content": "new msg"}],
+            )
+
+            convs = [
+                {"id": "idle-old", "state": {"runState": "RUN_STATE_IDLE"}},
+                {"id": "running-old", "state": {"runState": "RUN_STATE_RUNNING"}},
+                {"id": "reactivated-old", "state": {"runState": "RUN_STATE_IDLE"}},
+                {"id": "active-new", "state": {"runState": "RUN_STATE_IDLE"}},
+            ]
+            sup = rp.find_superseded_conversations(
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual([x["cid"] for x in sup], ["idle-old"])
+
+            dry_archived = rp.archive_superseded_sessions(
+                dry_run=True,
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual(len(dry_archived), 1)
+            self.assertTrue(dry_archived[0]["ok"])
+            self.assertTrue(dry_archived[0]["dry_run"])
+
+            # 驗證 Stop 與 SessionStart Hook 的 protojson 輸出格式嚴格合規
+            hook_py = os.path.join(SCRIPT_DIR, "auto_archive_hook.py")
+            stop_out = subprocess.check_output(
+                [sys.executable, hook_py],
+                input=json.dumps({"hookEventName": "Stop", "conversationId": "no-relay"}),
+                text=True,
+            )
+            self.assertEqual(json.loads(stop_out), {"decision": "stop"})
+
+            start_out = subprocess.check_output(
+                [sys.executable, hook_py],
+                input=json.dumps({"hookEventName": "SessionStart", "conversationId": "no-binding"}),
+                text=True,
+            )
+            self.assertEqual(json.loads(start_out), {})
+
+    def test_custom_gate_regex_and_offline_demo(self) -> None:
+        import subprocess
+
+        old_val = os.environ.get("AGY_SESSION_RADAR_EXTRA_GATE_REGEX")
+        try:
+            os.environ["AGY_SESSION_RADAR_EXTRA_GATE_REGEX"] = r"REQUIRE_CAB_SIGNOFF"
+            self.assertTrue(rp.matches_gate_pattern("Blocked: REQUIRE_CAB_SIGNOFF before deploy"))
+        finally:
+            if old_val is None:
+                os.environ.pop("AGY_SESSION_RADAR_EXTRA_GATE_REGEX", None)
+            else:
+                os.environ["AGY_SESSION_RADAR_EXTRA_GATE_REGEX"] = old_val
+
+        demo_py = os.path.join(SCRIPT_DIR, "demo.py")
+        demo_out = subprocess.check_output([sys.executable, demo_py], text=True)
+        self.assertIn("PAUSED_UNSTARTED", demo_out)
+        self.assertIn("PAUSED_INTERRUPTED", demo_out)
+        self.assertIn("Protected from blind auto-resume", demo_out)
+
+
+if __name__ == "__main__":
+    unittest.main()
