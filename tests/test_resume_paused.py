@@ -3,6 +3,7 @@
 檔案用途：驗證 resume_paused.py 的交棒鏈去重、六態確定性分類、安全閘門保護與無 Compaction Guard 降級能力。
 """
 
+from datetime import datetime, timezone
 import json
 import os
 import sys
@@ -332,6 +333,75 @@ class ResumePausedTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(start_out), {})
 
+    def test_child_newer_activity_supersedes_parent_follow_up_until_parent_reactivated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            t1 = datetime(2026, 12, 26, 13, 12, 48, tzinfo=timezone.utc).timestamp()
+            with open(os.path.join(anc, ".relays", "r1.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "parent-1", "spawned_cid": "child-1", "created_at": t1}, f)
+
+            # T2 > T1: 使用者先在父對話補問一題；T3 > T2: 接著進入子對話繼續
+            _write_transcript(
+                brain,
+                "parent-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:37:16Z", "content": "follow up in parent"}],
+            )
+            _write_transcript(
+                brain,
+                "child-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:50:20Z", "content": "continue in child"}],
+            )
+
+            convs = [
+                {"id": "parent-1", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:44:27Z"}},
+                {"id": "child-1", "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:51:00Z"}},
+            ]
+            sup = rp.find_superseded_conversations(
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual([x["cid"] for x in sup], ["parent-1"])
+
+            now = datetime(2026, 12, 26, 14, 0, 0, tzinfo=timezone.utc).timestamp()
+            items, stats = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual([it.cid for it in items], ["child-1"])
+            self.assertEqual(stats["superseded_skipped"], 1)
+
+            # T4 > T3 + 10s: 使用者又回到父對話發言，必須重新保護不可封存或跳過
+            _write_transcript(
+                brain,
+                "parent-1",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:55:00Z", "content": "back to parent"}],
+            )
+            sup_after = rp.find_superseded_conversations(
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual(sup_after, [])
+            items_after, stats_after = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual({it.cid for it in items_after}, {"parent-1", "child-1"})
+            self.assertEqual(stats_after["superseded_skipped"], 0)
+
     def test_custom_gate_regex_and_offline_demo(self) -> None:
         import subprocess
 
@@ -515,6 +585,217 @@ class ResumePausedTests(unittest.TestCase):
             resumed_cli = json.loads(buf_cid.getvalue())["resumed"]
             self.assertEqual(len(resumed_cli), 1)
             self.assertTrue(resumed_cli[0]["cross_vendor_review"])
+
+    def test_supersession_edge_cases_and_archive_after_stop_worker(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            t1 = datetime(2026, 12, 26, 13, 0, 0, tzinfo=timezone.utc).timestamp()
+
+            # 1. resumed-from:<parent> 標籤與 relay 共存，且子對話 createTime 晚於 relay.created_at 時，仍須保留真實 child cid 計算有效時間
+            with open(os.path.join(anc, ".relays", "r_tag.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "p-hybrid", "spawned_cid": "c-hybrid", "created_at": t1}, f)
+            _write_transcript(
+                brain,
+                "p-hybrid",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:10:00Z", "content": "followup"}],
+            )
+            _write_transcript(
+                brain,
+                "c-hybrid",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:20:00Z", "content": "child newer"}],
+            )
+
+            # 2. 自指 relay (source == spawned) 絕不可自我淘汰或封存
+            with open(os.path.join(anc, ".relays", "r_self.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "self-rel", "spawned_cid": "self-rel", "created_at": t1}, f)
+            _write_transcript(
+                brain,
+                "self-rel",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T20:00:00Z", "content": "active self"}],
+            )
+
+            # 3. 多條出向 relay：較早 relay 的子對話 (ca) 若有較新活動，不可被後建較不活躍的 relay (cb) 蓋掉
+            with open(os.path.join(anc, ".relays", "r_ma.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "pm-multi", "spawned_cid": "ca-active", "created_at": t1}, f)
+            with open(os.path.join(anc, ".relays", "r_mb.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "pm-multi", "spawned_cid": "cb-stale", "created_at": t1 + 60}, f)
+            _write_transcript(
+                brain,
+                "pm-multi",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:10:00Z", "content": "pm followup"}],
+            )
+            _write_transcript(
+                brain,
+                "ca-active",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:20:00Z", "content": "ca latest"}],
+            )
+            _write_transcript(
+                brain,
+                "cb-stale",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:02:00Z", "content": "cb early"}],
+            )
+
+            # 4. 已封存子對話即使磁碟殘留較新 transcript（且父對話無新發言），也不得誤封存或隱藏父對話；非有限 created_at 須 fail-closed
+            with open(os.path.join(anc, ".relays", "r_arch.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "p-arch-child", "spawned_cid": "c-archived", "created_at": t1}, f)
+            with open(os.path.join(anc, ".relays", "r_inf.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "p-inf", "spawned_cid": "c-hybrid", "created_at": float("inf")}, f, allow_nan=True)
+            with open(os.path.join(anc, ".relays", "r_bool.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "p-bool", "spawned_cid": "c-hybrid", "created_at": True}, f)
+            _write_transcript(
+                brain,
+                "p-arch-child",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T12:55:00Z", "content": "before relay"}],
+            )
+            _write_transcript(
+                brain,
+                "c-archived",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:30:00Z", "content": "stale archived child"}],
+            )
+
+            convs = [
+                {"id": "p-hybrid", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
+                {
+                    "id": "c-hybrid",
+                    "metadata": {"createTime": "2026-12-26T13:00:05Z", "tags": ["resumed-from:p-hybrid"]},
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:20:00Z"},
+                },
+                {"id": "self-rel", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T20:00:00Z"}},
+                {"id": "pm-multi", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
+                {"id": "ca-active", "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:20:00Z"}},
+                {"id": "cb-stale", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:02:00Z"}},
+                {"id": "p-arch-child", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T12:55:00Z"}},
+                {
+                    "id": "c-archived",
+                    "annotations": {"archived": True},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:30:00Z"},
+                },
+                {"id": "p-inf", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
+                {"id": "p-bool", "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:10:00Z"}},
+                # 仍在 RUNNING 的父對話在 audit_sessions 中亦應保持可見
+                {"id": "p-running", "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T13:05:00Z"}},
+                {
+                    "id": "c-from-running",
+                    "metadata": {"createTime": "2026-12-26T13:06:00Z", "tags": ["resumed-from:p-running"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T13:06:00Z"},
+                },
+            ]
+
+            store = rp.load_anchor_store(anc)
+            self.assertEqual(store.incoming_by_spawned["c-hybrid"]["source_cid"], "p-hybrid")
+
+            sup = rp.find_superseded_conversations(
+                caller_cid="self",
+                brain_root=brain,
+                anchor_root=anc,
+                conversations=convs,
+            )
+            self.assertEqual({x["cid"] for x in sup}, {"p-hybrid", "pm-multi"})
+
+            now = datetime(2026, 12, 26, 21, 0, 0, tzinfo=timezone.utc).timestamp()
+            items, _ = rp.audit_sessions(
+                caller_cid="self",
+                brain_root=brain,
+                config_root=os.path.join(tmp, "no-cfg"),
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            item_ids = {it.cid for it in items}
+            self.assertNotIn("p-hybrid", item_ids)
+            self.assertNotIn("pm-multi", item_ids)
+            self.assertIn("self-rel", item_ids)
+            self.assertIn("p-arch-child", item_ids)
+            self.assertIn("p-inf", item_ids)
+            self.assertIn("p-bool", item_ids)
+            self.assertIn("p-running", item_ids)
+
+            # 5. archive_after_stop_worker 完整驗證（T1 < T2 < T3 封存、T4 回頭重啟保護、各類無效/不匹配 relay 即使子對話有活動亦須 fail-closed、已封存子對話保護）
+            skey_h = rp.session_key_for_cid("p-hybrid")
+            with open(os.path.join(anc, ".relays", f"relay-{skey_h}.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "p-hybrid", "spawned_cid": "c-hybrid", "created_at": t1}, f)
+
+            def fake_rpc_ok(method: str, payload: dict, **kwargs) -> dict:
+                cid_arg = payload.get("conversationId")
+                if method == "GetConversation":
+                    if cid_arg == "c-hybrid":
+                        return {"conversation": {"id": "c-hybrid", "annotations": {"archived": False}}}
+                    if cid_arg == "c-archived":
+                        return {"conversation": {"id": "c-archived", "annotations": {"archived": True}}}
+                    return {"conversation": {"id": cid_arg, "annotations": {"archived": False}, "state": {"runState": "RUN_STATE_IDLE"}}}
+                if method == "UpdateConversation":
+                    return {"conversation": {"id": cid_arg, "annotations": {"archived": True}}}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            with mock.patch.object(rp, "call_conversation_rpc", side_effect=fake_rpc_ok):
+                res_archive = rp.archive_after_stop_worker(
+                    "p-hybrid",
+                    "c-hybrid",
+                    brain_root=brain,
+                    anchor_root=anc,
+                )
+                self.assertEqual(res_archive, {"ok": True, "cid": "p-hybrid", "archived": True, "dry_run": False})
+
+                # 即使子對話 (c-hybrid) 有活躍 USER_EXPLICIT 活動，只要 relay 缺失 / Infinity / 0 / bool / 非 dict / spawned_cid 不符，皆必須 fail closed
+                res_missing = rp.archive_after_stop_worker(
+                    "p-no-relay",
+                    "c-hybrid",
+                    brain_root=brain,
+                    anchor_root=anc,
+                )
+                self.assertEqual(res_missing, {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"})
+
+                skey_bad = rp.session_key_for_cid("p-bad-relay")
+                bad_relay_fp = os.path.join(anc, ".relays", f"relay-{skey_bad}.json")
+                for bad_obj in (
+                    ["not-a-dict"],
+                    {"source_cid": "p-bad-relay", "spawned_cid": "", "created_at": t1},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "other-child", "created_at": t1},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "c-hybrid", "created_at": 0},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "c-hybrid", "created_at": True},
+                    {"source_cid": "p-bad-relay", "spawned_cid": "c-hybrid", "created_at": float("inf")},
+                ):
+                    with open(bad_relay_fp, "w", encoding="utf-8") as f:
+                        json.dump(bad_obj, f, allow_nan=True)
+                    self.assertEqual(
+                        rp.archive_after_stop_worker(
+                            "p-bad-relay",
+                            "c-hybrid",
+                            brain_root=brain,
+                            anchor_root=anc,
+                        ),
+                        {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"},
+                    )
+
+                # 子對話本身已封存 -> 不可封存父對話
+                skey_arch = rp.session_key_for_cid("p-arch-child")
+                with open(os.path.join(anc, ".relays", f"relay-{skey_arch}.json"), "w", encoding="utf-8") as f:
+                    json.dump({"source_cid": "p-arch-child", "spawned_cid": "c-archived", "created_at": t1}, f)
+                res_arch_child = rp.archive_after_stop_worker(
+                    "p-arch-child",
+                    "c-archived",
+                    brain_root=brain,
+                    anchor_root=anc,
+                )
+                self.assertEqual(res_arch_child, {"ok": False, "reason": "CHILD_ARCHIVED"})
+
+                # T4 > T3 + 10s：使用者又回到父對話發言 -> REACTIVATED_BY_USER
+                _write_transcript(
+                    brain,
+                    "p-hybrid",
+                    [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-26T13:30:00Z", "content": "back"}],
+                )
+                res_react = rp.archive_after_stop_worker(
+                    "p-hybrid",
+                    "c-hybrid",
+                    brain_root=brain,
+                    anchor_root=anc,
+                )
+                self.assertEqual(res_react, {"ok": False, "reason": "REACTIVATED_BY_USER"})
 
 
 if __name__ == "__main__":
