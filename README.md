@@ -104,6 +104,6 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --ar
 | 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving (this repo) |
 | 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT |
 
-Read [TECHNICAL.md](TECHNICAL.md) for the complexity analysis, transcript tail parser design, and hook protocol invariants.
+Read [TECHNICAL.md](TECHNICAL.md) for the complexity analysis, transcript tail parser design, and hook protocol invariants, or run the [Synthetic 3-Piece Harness Benchmark](docs/3-piece-harness-benchmark.md) (`python3 -B scripts/benchmark_3piece_harness.py`) across Compaction Guard, Session Radar, and ReviewLatch.
 
 MIT © 2026 sunpochin.

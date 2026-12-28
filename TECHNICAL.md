@@ -69,3 +69,7 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
    - *Rejected*: `RUN_STATE_IDLE` includes completed tasks, architectural option prompts waiting for human selection (`WAITING_USER`), and release/review safety gates (`BLOCKED_GATE`). Blind resumption causes unauthorized actions or wasted tokens.
 4. **Duplicating Cross-Vendor PR Review & Fallback Playbooks in Session-Radar Docs**:
    - *Rejected*: Maintaining model CLI commands and quota fallback ladders across both this repository and `reviewlatch` creates drift. Session docs defer PR delivery and review-gate specifications to `sunpochin/reviewlatch` as the SSOT.
+
+## 4. Synthetic 3-Piece Harness Benchmark
+
+`scripts/benchmark_3piece_harness.py` (covered by `tests/test_3piece_harness_benchmark.py` and documented in [docs/3-piece-harness-benchmark.md](docs/3-piece-harness-benchmark.md)) provides an offline, CI-safe synthetic integration harness spanning Compaction Guard's 5-section/relay artifacts, Session Radar's `audit_sessions()`/`select_targets()`/`auto_archive_hook.py` protojson fast path, and ReviewLatch's `agy-review-state:v1` stop-loss/stale-head invariants, plus optional `--compaction-guard-dir` / `--reviewlatch-dir` live sibling CLI cross-checks.
