@@ -59,6 +59,16 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
 - **PR Review SSOT**: `antigravity-session-radar` strictly owns deterministic session discovery, safety-gated parallel resume, and `O(1)` auto-archiving. By default, bulk `--resume` never touches `BLOCKED_GATE` sessions. When the user explicitly targets a specific `BLOCKED_GATE` session with a continue-fixing instruction (or passes `--cross-vendor-review`), `build_effective_continue_prompt()` retains its idempotent runtime policy hook for compatibility, while [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) serves as the Single Source of Truth for PR delivery gates, cross-vendor review loops, receipt trust, and fallback rules.
 - **Backward-Compatible Plugin ID & Path**: The repository display name and URLs are `Antigravity Session Radar` (`sunpochin/antigravity-session-radar`), while the local install directory (`~/.gemini/config/plugins/agy-session-radar`), `plugin.json` `"name"`, and `hooks.json` key intentionally remain `agy-session-radar` so existing installed hooks never break.
 
+### 2.6 Mobile Brief Mode (`--mobile`, `<= 15` Lines Hard Cap)
+
+`format_mobile_brief()` condenses the 7 session categories into three mobile-scannable buckets (**進行中**, **待驗收**, **卡住**) and guarantees a strict `<= 15` line output with copyable one-click resume commands pinned at the bottom:
+- **Priority Bucket Mapping & Ordering**:
+  - **進行中 (`running`)**: `RUNNING` sorted by newest `update_epoch`.
+  - **待驗收 (`review`)**: `WAITING_USER` prioritized ahead of `DONE` so pending human decisions are never crowded out by completed chats.
+  - **卡住 (`blocked`)**: `BLOCKED_GATE` > `PAUSED_INTERRUPTED` > `PAUSED_PENDING_RELAY` > `PAUSED_UNSTARTED`.
+- **Dynamic Line-Budget Allocator**: Reserves fixed lines first (1 summary header + 3 bucket lines + 1–2 bottom resume commands), gives every non-empty bucket at least 1 slot, fills up to target caps (`blocked=4, review=3, running=2`), and redistributes leftover budget when any bucket is empty.
+- **Markdown & Newline Sanitization**: `_sanitize_mobile_text()` collapses whitespace/newlines and escapes `[` / `]` / `|` so arbitrary conversation titles cannot break Markdown links or exceed the 15-line cap.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -69,3 +79,5 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
    - *Rejected*: `RUN_STATE_IDLE` includes completed tasks, architectural option prompts waiting for human selection (`WAITING_USER`), and release/review safety gates (`BLOCKED_GATE`). Blind resumption causes unauthorized actions or wasted tokens.
 4. **Duplicating Cross-Vendor PR Review & Fallback Playbooks in Session-Radar Docs**:
    - *Rejected*: Maintaining model CLI commands and quota fallback ladders across both this repository and `reviewlatch` creates drift. Session docs defer PR delivery and review-gate specifications to `sunpochin/reviewlatch` as the SSOT.
+5. **Truncating the Full Markdown Table to 15 Lines for Mobile Mode**:
+   - *Rejected*: Naive head truncation cuts off the bottom resume commands and drops entire buckets whenever `RUNNING` or `DONE` rows appear first. A dedicated budget allocator preserves all three buckets and pins the one-click commands at the tail.

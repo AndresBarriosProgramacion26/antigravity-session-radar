@@ -31,6 +31,18 @@ AUTO_RESUMABLE_STATES = {
     "PAUSED_INTERRUPTED",
     "PAUSED_PENDING_RELAY",
 }
+MOBILE_BRIEF_MAX_LINES = 15
+# 使用 ~ 保持可攜性，避免在輸出或程式內寫死本機絕對路徑
+DEFAULT_MOBILE_SCRIPT_CMD = "python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py"
+_MOBILE_STATUS_TAGS = {
+    "RUNNING": "執行中",
+    "WAITING_USER": "待拍板",
+    "DONE": "已交付",
+    "BLOCKED_GATE": "閘門",
+    "PAUSED_INTERRUPTED": "中斷",
+    "PAUSED_PENDING_RELAY": "交棒",
+    "PAUSED_UNSTARTED": "未啟",
+}
 
 DEFAULT_CONTINUE_PROMPT = (
     "請接續前次未完成的已授權任務範圍，先確認目前分支／worktree 與相關檔案狀態，直接完成剩餘實作、驗證與交付回報；"
@@ -1413,6 +1425,154 @@ def format_markdown_report(
     return "\n".join(lines)
 
 
+def _sanitize_mobile_text(text: str, max_len: int) -> str:
+    # 壓平換行與 Markdown 特殊符號，避免單筆標題撐破手機版 15 行上限或破壞連結語法
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    cleaned = cleaned.replace("[", "(").replace("]", ")").replace("|", "/")
+    if len(cleaned) > max_len:
+        return cleaned[: max(1, max_len - 1)] + "…"
+    return cleaned
+
+
+def _classify_mobile_buckets(
+    items: List[SessionAuditItem],
+) -> Tuple[List[SessionAuditItem], List[SessionAuditItem], List[SessionAuditItem]]:
+    running = sorted(
+        (it for it in items if it.category == "RUNNING"),
+        key=lambda it: -it.update_epoch,
+    )
+    # 待驗收優先把需人類拍板的 WAITING_USER 排在最近完成的 DONE 之前，避免被大量已完成對話洗掉
+    review = sorted(
+        (it for it in items if it.category in {"WAITING_USER", "DONE"}),
+        key=lambda it: (0 if it.category == "WAITING_USER" else 1, -it.update_epoch),
+    )
+    blocked_order = {
+        "BLOCKED_GATE": 0,
+        "PAUSED_INTERRUPTED": 1,
+        "PAUSED_PENDING_RELAY": 2,
+        "PAUSED_UNSTARTED": 3,
+    }
+    blocked = sorted(
+        (it for it in items if it.category in blocked_order),
+        key=lambda it: (blocked_order[it.category], -it.update_epoch),
+    )
+    return running, review, blocked
+
+
+def _build_mobile_resume_commands(
+    review: List[SessionAuditItem],
+    blocked: List[SessionAuditItem],
+    script_cmd: str,
+) -> List[str]:
+    auto_resumable = [it for it in blocked if it.category in AUTO_RESUMABLE_STATES]
+    gated = [it for it in blocked if it.category == "BLOCKED_GATE"]
+    waiting = [it for it in review if it.category == "WAITING_USER"]
+
+    if auto_resumable:
+        cmds = [f"⚡ 續跑卡住：`{script_cmd} --resume`"]
+        if gated:
+            cmds.append(
+                f'⚡ 閘門續修：`{script_cmd} --resume --cid {gated[0].cid[:8]} --cross-vendor-review --prompt "繼續修"`'
+            )
+        elif waiting:
+            cmds.append(
+                f'⚡ 拍板續跑：`{script_cmd} --resume --cid {waiting[0].cid[:8]} --prompt "<決策>"`'
+            )
+        return cmds
+    if gated:
+        return [
+            f'⚡ 授權續修：`{script_cmd} --resume --cid {gated[0].cid[:8]} --cross-vendor-review --prompt "繼續修"`'
+        ]
+    if waiting:
+        return [
+            f'⚡ 拍板續跑：`{script_cmd} --resume --cid {waiting[0].cid[:8]} --prompt "<決策>"`'
+        ]
+    return [f"⚡ 重整戰報：`{script_cmd} --scan --mobile`（目前無需續跑）"]
+
+
+def format_mobile_brief(
+    items: List[SessionAuditItem],
+    stats: Dict[str, int],
+    elapsed_ms: float,
+    *,
+    max_lines: int = MOBILE_BRIEF_MAX_LINES,
+    script_cmd: str = DEFAULT_MOBILE_SCRIPT_CMD,
+) -> str:
+    """輸出 <=15 行的手機極簡戰報，依預算保留進行中／待驗收／卡住三欄與底部一鍵續跑指令。"""
+    running, review, blocked = _classify_mobile_buckets(items)
+    cmd_lines = _build_mobile_resume_commands(review, blocked, script_cmd)
+
+    # 先扣掉表頭、三個區段標題與底部續跑指令的固定行數，確保一鍵指令絕不會被截斷
+    fixed_lines = 1 + 3 + len(cmd_lines)
+    non_empty_count = sum(1 for bucket in (running, review, blocked) if bucket)
+    if len(cmd_lines) == 2 and (max_lines - fixed_lines) < non_empty_count:
+        cmd_lines = cmd_lines[:1]
+        fixed_lines = 1 + 3 + len(cmd_lines)
+
+    item_budget = max(0, max_lines - fixed_lines)
+    buckets = {"blocked": blocked, "review": review, "running": running}
+    alloc = {"blocked": 0, "review": 0, "running": 0}
+    priority_order = ("blocked", "review", "running")
+
+    # 1. 先讓每個非空欄位至少顯示 1 筆，避免有資料卻完全看不見
+    for key in priority_order:
+        if item_budget <= 0:
+            break
+        if buckets[key]:
+            alloc[key] = 1
+            item_budget -= 1
+
+    # 2. 再依卡住 > 待驗收 > 進行中的建議配額補足（預設上限 4 / 3 / 2）
+    target_caps = {"blocked": 4, "review": 3, "running": 2}
+    for key in priority_order:
+        if item_budget <= 0:
+            break
+        cap = min(len(buckets[key]), target_caps[key])
+        add = min(item_budget, max(0, cap - alloc[key]))
+        alloc[key] += add
+        item_budget -= add
+
+    # 3. 若有欄位為空而仍有剩餘預算，順移給其他仍有未顯示項目的欄位
+    while item_budget > 0:
+        progressed = False
+        for key in priority_order:
+            if item_budget <= 0:
+                break
+            if alloc[key] < len(buckets[key]):
+                alloc[key] += 1
+                item_budget -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    lines = [
+        f"📡 Radar 戰報 ({elapsed_ms:.0f}ms)｜進行中 {len(running)}｜待驗收 {len(review)}｜卡住 {len(blocked)}"
+    ]
+    sections = (
+        ("running", "▶", "進行中"),
+        ("review", "✅", "待驗收"),
+        ("blocked", "🚧", "卡住"),
+    )
+    for key, icon, label in sections:
+        bucket = buckets[key]
+        shown = alloc[key]
+        if not bucket:
+            lines.append(f"{icon} {label} (0)：無")
+            continue
+        if shown < len(bucket):
+            lines.append(f"{icon} {label} ({len(bucket)}，前 {shown})")
+        else:
+            lines.append(f"{icon} {label} ({len(bucket)})")
+        for it in bucket[:shown]:
+            tag = _MOBILE_STATUS_TAGS.get(it.category, it.category)
+            proj = _sanitize_mobile_text(it.project_name, 12)
+            title = _sanitize_mobile_text(it.title, 24)
+            lines.append(f"- `{it.cid[:8]}` [{tag}] {proj}｜[{title}](conversation://{it.cid})")
+
+    lines.extend(cmd_lines)
+    return "\n".join(lines[:max_lines])
+
+
 def select_targets(
     items: List[SessionAuditItem],
     cid_filters: List[str],
@@ -1451,6 +1611,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--limit", type=int, default=80, help="Max conversations to fetch (default: 80).")
     parser.add_argument("--max-age-hours", type=float, default=72.0, help="Only inspect sessions updated within N hours (default: 72).")
     parser.add_argument("--dry-run", action="store_true", help="Preview resume actions without creating conversations.")
+    parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     args = parser.parse_args(argv)
 
@@ -1493,32 +1654,31 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.resume:
         if args.json:
-            print(
-                json.dumps(
+            payload: Dict[str, Any] = {
+                "ok": True,
+                "elapsed_ms": round(elapsed_ms, 1),
+                "stats": stats,
+                "sessions": [
                     {
-                        "ok": True,
-                        "elapsed_ms": round(elapsed_ms, 1),
-                        "stats": stats,
-                        "sessions": [
-                            {
-                                "cid": it.cid,
-                                "title": it.title,
-                                "project_id": it.project_id,
-                                "project_name": it.project_name,
-                                "workspace_path": it.workspace_path,
-                                "category": it.category,
-                                "reason": it.reason,
-                                "step_count": it.step_count,
-                                "model": it.model,
-                            }
-                            for it in items
-                            if args.include_done or it.category != "DONE"
-                        ],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+                        "cid": it.cid,
+                        "title": it.title,
+                        "project_id": it.project_id,
+                        "project_name": it.project_name,
+                        "workspace_path": it.workspace_path,
+                        "category": it.category,
+                        "reason": it.reason,
+                        "step_count": it.step_count,
+                        "model": it.model,
+                    }
+                    for it in items
+                    if args.include_done or it.category != "DONE"
+                ],
+            }
+            if args.mobile:
+                payload["mobile_brief"] = format_mobile_brief(items, stats, elapsed_ms)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif args.mobile:
+            print(format_mobile_brief(items, stats, elapsed_ms))
         else:
             print(format_markdown_report(items, stats, elapsed_ms, include_done=args.include_done))
         return 0
@@ -1528,6 +1688,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         msg = {"ok": True, "elapsed_ms": round(elapsed_ms, 1), "resumed": [], "message": "No matching paused sessions to resume."}
         if args.json:
             print(json.dumps(msg, ensure_ascii=False, indent=2))
+        elif args.mobile:
+            print(format_mobile_brief(items, stats, elapsed_ms))
         else:
             print(format_markdown_report(items, stats, elapsed_ms, include_done=False))
             print("\n無符合自動續跑條件的 `PAUSED_*` 對話（停在 `WAITING_USER` / `BLOCKED_GATE` 的對話已受安全保護略過；若要強制指定請加 `--cid <prefix> --prompt \"...\"`）。")

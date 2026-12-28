@@ -3,12 +3,16 @@
 檔案用途：驗證 resume_paused.py 的交棒鏈去重、六態確定性分類、安全閘門保護與無 Compaction Guard 降級能力。
 """
 
+import contextlib
 from datetime import datetime, timezone
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
 sys.path.insert(0, SCRIPT_DIR)
@@ -796,6 +800,135 @@ class ResumePausedTests(unittest.TestCase):
                     anchor_root=anc,
                 )
                 self.assertEqual(res_react, {"ok": False, "reason": "REACTIVATED_BY_USER"})
+
+    def _make_item(
+        self,
+        cid: str,
+        category: str,
+        *,
+        project: str = "demo-proj",
+        title: str = "Demo Task",
+        update_epoch: float = 1798280000.0,
+    ) -> rp.SessionAuditItem:
+        return rp.SessionAuditItem(
+            cid=cid,
+            title=title,
+            project_id="proj-1",
+            project_name=project,
+            workspace_path="",
+            run_state="RUN_STATE_RUNNING" if category == "RUNNING" else "RUN_STATE_IDLE",
+            category=category,
+            reason=f"reason-{category}",
+            update_epoch=update_epoch,
+            step_count=3,
+        )
+
+    def test_mobile_brief_buckets_priority_and_strict_15_line_cap(self) -> None:
+        # 1. 空清單也須維持固定三欄與底部重整指令，且不超過 15 行
+        empty_brief = rp.format_mobile_brief([], {"listed": 0, "superseded_skipped": 0}, 12.0)
+        empty_lines = empty_brief.splitlines()
+        self.assertLessEqual(len(empty_lines), 15)
+        self.assertIn("進行中 0｜待驗收 0｜卡住 0", empty_lines[0])
+        self.assertIn("▶ 進行中 (0)：無", empty_brief)
+        self.assertIn("✅ 待驗收 (0)：無", empty_brief)
+        self.assertIn("🚧 卡住 (0)：無", empty_brief)
+        self.assertIn("--scan --mobile", empty_lines[-1])
+
+        # 2. 高負載＋含換行／方括號／管線符號的髒標題：嚴格壓在 15 行內且保留底部雙指令
+        items = []
+        for i in range(10):
+            items.append(self._make_item(f"run-{i:04d}-aaaa", "RUNNING", title=f"Run\n[{i}] | task", update_epoch=100 + i))
+            items.append(self._make_item(f"don-{i:04d}-bbbb", "DONE", title=f"Done {i}", update_epoch=200 + i))
+        for i in range(3):
+            items.append(self._make_item(f"wat-{i:04d}-cccc", "WAITING_USER", title=f"Wait {i}", update_epoch=50 + i))
+        for i in range(5):
+            items.append(self._make_item(f"gat-{i:04d}-dddd", "BLOCKED_GATE", title=f"Gate {i}", update_epoch=300 + i))
+        for i in range(8):
+            items.append(self._make_item(f"int-{i:04d}-eeee", "PAUSED_INTERRUPTED", title=f"Int {i}", update_epoch=400 + i))
+        for i in range(4):
+            items.append(self._make_item(f"uns-{i:04d}-ffff", "PAUSED_UNSTARTED", title=f"Uns {i}", update_epoch=500 + i))
+
+        heavy_brief = rp.format_mobile_brief(items, {"listed": len(items), "superseded_skipped": 2}, 42.3)
+        heavy_lines = heavy_brief.splitlines()
+        self.assertLessEqual(len(heavy_lines), 15)
+        self.assertIn("進行中 10｜待驗收 13｜卡住 17", heavy_lines[0])
+        self.assertIn("▶ 進行中 (10，前 2)", heavy_brief)
+        self.assertIn("✅ 待驗收 (13，前 3)", heavy_brief)
+        self.assertIn("🚧 卡住 (17，前 4)", heavy_brief)
+        # 待驗收必須優先保留 WAITING_USER 而非被大量 DONE 洗掉
+        self.assertIn("wat-0002", heavy_brief)
+        self.assertNotIn("don-0009", heavy_brief)
+        # 卡住必須優先保留 BLOCKED_GATE，且標題特殊符號已安全淨化
+        self.assertIn("gat-0004", heavy_brief)
+        self.assertIn("Run (9) / task", heavy_brief)
+        # 底部兩條一鍵續跑指令必須完整保留
+        self.assertIn("--resume`", heavy_lines[-2])
+        self.assertIn("--resume --cid gat-0004 --cross-vendor-review --prompt \"繼續修\"", heavy_lines[-1])
+
+        # 3. 不平衡負載（進行中為 0、待驗收 1 筆、卡住 12 筆）：剩餘行預算應流向卡住項目
+        unbalanced = [self._make_item("done-only-1111", "DONE")] + [
+            self._make_item(f"paus-{i:04d}-2222", "PAUSED_INTERRUPTED", update_epoch=100 + i)
+            for i in range(12)
+        ]
+        unbal_brief = rp.format_mobile_brief(unbalanced, {"listed": 13, "superseded_skipped": 0}, 15.0)
+        unbal_lines = unbal_brief.splitlines()
+        self.assertLessEqual(len(unbal_lines), 15)
+        self.assertIn("▶ 進行中 (0)：無", unbal_brief)
+        self.assertIn("🚧 卡住 (12，前 9)", unbal_brief)
+
+    def test_mobile_brief_one_click_commands_and_cli_integration(self) -> None:
+        # 1. 只有 WAITING_USER 時提供拍板續跑指令
+        wait_only = [self._make_item("9c15d883-wait", "WAITING_USER")]
+        wait_brief = rp.format_mobile_brief(wait_only, {"listed": 1, "superseded_skipped": 0}, 8.0)
+        self.assertIn('--resume --cid 9c15d883 --prompt "<決策>"', wait_brief)
+
+        # 2. 只有 BLOCKED_GATE 時提供授權續修指令
+        gate_only = [self._make_item("d302a119-gate", "BLOCKED_GATE")]
+        gate_brief = rp.format_mobile_brief(gate_only, {"listed": 1, "superseded_skipped": 0}, 8.0)
+        self.assertIn('--resume --cid d302a119 --cross-vendor-review --prompt "繼續修"', gate_brief)
+
+        # 3. 只有 PAUSED_* 時提供一鍵批次 --resume 指令
+        paused_only = [self._make_item("4b90e712-int", "PAUSED_INTERRUPTED")]
+        paused_brief = rp.format_mobile_brief(paused_only, {"listed": 1, "superseded_skipped": 0}, 8.0)
+        self.assertIn("--resume`", paused_brief)
+        self.assertNotIn("--cross-vendor-review", paused_brief)
+
+        # 4. CLI main(["--scan", "--mobile"]) 與 main(["--scan", "--mobile", "--json"])
+        sample = [
+            self._make_item("a771f005-run", "RUNNING"),
+            self._make_item("9c15d883-wait", "WAITING_USER"),
+            self._make_item("4b90e712-int", "PAUSED_INTERRUPTED"),
+        ]
+        with mock.patch.object(rp, "audit_sessions", return_value=(sample, {"listed": 3, "superseded_skipped": 0})):
+            buf_text = io.StringIO()
+            with contextlib.redirect_stdout(buf_text):
+                rc_text = rp.main(["--scan", "--mobile"])
+            self.assertEqual(rc_text, 0)
+            out_text = buf_text.getvalue().strip()
+            self.assertLessEqual(len(out_text.splitlines()), 15)
+            self.assertIn("📡 Radar 戰報", out_text)
+
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc_json = rp.main(["--scan", "--mobile", "--json"])
+            self.assertEqual(rc_json, 0)
+            payload = json.loads(buf_json.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertIn("mobile_brief", payload)
+            self.assertLessEqual(len(payload["mobile_brief"].splitlines()), 15)
+
+        # 5. scripts/demo.py --mobile 子行程驗證
+        demo_path = os.path.join(SCRIPT_DIR, "demo.py")
+        proc = subprocess.run(
+            [sys.executable, demo_path, "--mobile"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        demo_lines = proc.stdout.strip().splitlines()
+        self.assertLessEqual(len(demo_lines), 15)
+        self.assertIn("📡 Radar 戰報", demo_lines[0])
+        self.assertIn("--resume", demo_lines[-2])
 
 
 if __name__ == "__main__":
