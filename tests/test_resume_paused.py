@@ -1111,12 +1111,16 @@ class ResumePausedTests(unittest.TestCase):
             }
 
         with (
+            tempfile.TemporaryDirectory() as lock_dir_fail,
+            tempfile.TemporaryDirectory() as lock_dir_json,
             mock.patch.object(rp, "audit_sessions", return_value=(items, {"listed": 16, "superseded_skipped": 0})),
             mock.patch.object(rp, "resume_single_session", side_effect=fake_resume),
         ):
+            # 隔離派發鎖目錄，避免測試污染真實 ~/.antigravity-anchors/.radar-locks 或因連續執行觸發冷卻期略過
             buf_fail = io.StringIO()
-            with contextlib.redirect_stdout(buf_fail):
-                rc_fail = rp.main(["--resume", "--mobile", "--max-age-hours", "0"])
+            with mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": lock_dir_fail}):
+                with contextlib.redirect_stdout(buf_fail):
+                    rc_fail = rp.main(["--resume", "--mobile", "--max-age-hours", "0"])
             self.assertEqual(rc_fail, 1)
             fail_lines = buf_fail.getvalue().strip().splitlines()
             self.assertLessEqual(len(fail_lines), 15)
@@ -1127,8 +1131,9 @@ class ResumePausedTests(unittest.TestCase):
             self.assertIn("--scan --mobile --max-age-hours 0", fail_lines[-1])
 
             buf_json = io.StringIO()
-            with contextlib.redirect_stdout(buf_json):
-                rc_json = rp.main(["--resume", "--mobile", "--json", "--max-age-hours", "0"])
+            with mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": lock_dir_json}):
+                with contextlib.redirect_stdout(buf_json):
+                    rc_json = rp.main(["--resume", "--mobile", "--json", "--max-age-hours", "0"])
             self.assertEqual(rc_json, 1)
             payload = json.loads(buf_json.getvalue())
             self.assertFalse(payload["ok"])
@@ -1203,8 +1208,10 @@ class ResumePausedTests(unittest.TestCase):
             ).stdout
             self.assertEqual(rendered, f"--cid={evil_cid}")
             if evil_cid == "--dry-run":
-                # 驗證 argparse 將 --cid=--dry-run 當成 --cid 值而非啟用 dry-run 旗標
+                # 驗證 argparse 將 --cid=--dry-run 當成 --cid 值而非啟用 dry-run 旗標，並隔離派發鎖目錄防止污染真實環境
                 with (
+                    tempfile.TemporaryDirectory() as lock_dir,
+                    mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": lock_dir}),
                     mock.patch.object(rp, "audit_sessions", return_value=([item], {"listed": 1, "superseded_skipped": 0})),
                     mock.patch.object(rp, "resume_single_session", return_value={"ok": True, "source_cid": evil_cid, "spawned_cid": "new-1", "spawned_title": "ok", "project": "demo-proj", "via": "native-rpc"}) as m_resume,
                 ):

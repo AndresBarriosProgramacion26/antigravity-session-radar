@@ -35,6 +35,12 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --scan --mobile
   ```
 
+Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--scan` stays `< 200 ms`):
+
+```bash
+python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg
+```
+
 If a terminal sandbox blocks loopback HTTP (`SANDBOX_BLOCKED` / `SERVICE_OFFLINE`
 / connection refused on `127.0.0.1`), retry the exact same command outside the
 sandbox.
@@ -78,6 +84,7 @@ The scanner automatically:
   Single Source of Truth for PR delivery gates, cross-vendor re-review, and
   quota-fallback rules.
 - **Preview payloads without creating conversations**: add `--dry-run`.
+- **Worktree collision & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`).
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash
   python3 "$RADAR_PY" --archive-superseded
