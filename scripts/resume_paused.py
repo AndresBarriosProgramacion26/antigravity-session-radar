@@ -232,6 +232,23 @@ def _as_dict(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _optional_dict(value: Any) -> Optional[Dict[str, Any]]:
+    """將省略欄位（None）視為空 dict；若欄位存在卻非 dict，回傳 None 以利封存路徑 fail-closed。"""
+    if value is None:
+        return {}
+    return value if isinstance(value, dict) else None
+
+
+def _validated_run_state(state: Dict[str, Any]) -> Optional[str]:
+    """讀取並驗證 runState；省略或空值時沿用預設 IDLE，非字串異常型別回傳 None 避免誤封存。"""
+    raw_run_state = state.get("runState")
+    if raw_run_state is None:
+        return "RUN_STATE_IDLE"
+    if not isinstance(raw_run_state, str):
+        return None
+    return raw_run_state or "RUN_STATE_IDLE"
+
+
 def _as_str_list(value: Any) -> List[str]:
     """只接受真正的 list 並抽出字串元素，避免將字串拆成字元或對 int 迭代而崩潰。"""
     if not isinstance(value, list):
@@ -421,8 +438,13 @@ def archive_after_stop_worker(
     if relay_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
 
-    max_epoch = (now_epoch + 300.0) if now_epoch is not None and math.isfinite(now_epoch) else None
-    if max_epoch is not None and relay_ts > max_epoch:
+    # 未指定時鐘覆寫時預設採用真實系統時間，避免 CLI / Hook 正式路徑關閉未來時間戳防護；
+    # 若明確傳入 bool 或非有限值，直接 fail-closed 而非靜默解除上限。
+    now = time.time() if now_epoch is None else now_epoch
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        return {"ok": False, "reason": "INVALID_NOW_EPOCH"}
+    max_epoch = now + 300.0
+    if relay_ts > max_epoch:
         return {"ok": False, "reason": "FUTURE_SUPERSESSION_TIMESTAMP"}
 
     # 若父對話在交棒（含子對話最新活動）後又有新的使用者發言，代表使用者重新啟用原視窗
@@ -449,7 +471,11 @@ def archive_after_stop_worker(
         )
         if not isinstance(child_conv, dict) or not child_conv.get("id"):
             return {"ok": False, "reason": "CHILD_NOT_FOUND"}
-        if _as_dict(child_conv.get("annotations")).get("archived"):
+        # 存在但非 dict 的 annotations 無法確認子對話是否已封存，必須 fail-closed 不得繼續封存父對話。
+        child_ann = _optional_dict(child_conv.get("annotations"))
+        if child_ann is None:
+            return {"ok": False, "reason": "INVALID_CHILD_ANNOTATIONS"}
+        if child_ann.get("archived"):
             return {"ok": False, "reason": "CHILD_ARCHIVED"}
     except LoopbackRpcError as exc:
         return {"ok": False, "reason": f"CHILD_CHECK_FAILED:{exc.code}"}
@@ -466,9 +492,18 @@ def archive_after_stop_worker(
             )
             if not isinstance(src_conv, dict) or not src_conv.get("id"):
                 return {"ok": False, "reason": "SOURCE_NOT_FOUND"}
-            if _as_dict(src_conv.get("annotations")).get("archived"):
+            # 不可將畸形 annotations / state / runState 靜默正規化為未封存的 IDLE，必須先驗證再決定封存。
+            src_ann = _optional_dict(src_conv.get("annotations"))
+            if src_ann is None:
+                return {"ok": False, "reason": "INVALID_SOURCE_ANNOTATIONS"}
+            if src_ann.get("archived"):
                 return {"ok": True, "cid": src, "already_archived": True}
-            rs = str(_as_dict(src_conv.get("state")).get("runState") or "RUN_STATE_IDLE")
+            src_state = _optional_dict(src_conv.get("state"))
+            if src_state is None:
+                return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
+            rs = _validated_run_state(src_state)
+            if rs is None:
+                return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
             if rs == "RUN_STATE_IDLE":
                 return archive_conversation(src)
         except LoopbackRpcError as exc:
@@ -699,7 +734,8 @@ def _collect_tag_lineage_details(
         if not cid:
             continue
         meta = _as_dict(conv.get("metadata"))
-        ann = _as_dict(conv.get("annotations"))
+        ann_opt = _optional_dict(conv.get("annotations"))
+        ann = ann_opt if ann_opt is not None else {}
         state = _as_dict(conv.get("state"))
         tags = _as_str_list(meta.get("tags")) + _as_str_list(ann.get("tags"))
         created_ts = _finite_epoch(parse_iso_epoch(meta.get("createTime")))
@@ -727,8 +763,8 @@ def _collect_tag_lineage_details(
             elif tag.startswith("lineage:") and not lineage_id:
                 lineage_id = tag.split(":", 1)[1].strip()
 
-        # 已封存節點與子代理不得競逐 lineage tip，避免把唯一仍活躍的主對話誤判為舊兄弟節點
-        if lineage_id and not ann.get("archived") and not meta.get("parentConversationId"):
+        # 已封存節點、畸形 annotations 與子代理不得競逐 lineage tip，避免把唯一仍活躍的主對話誤判為舊兄弟節點
+        if lineage_id and ann_opt is not None and not ann.get("archived") and not meta.get("parentConversationId"):
             lineage_members.setdefault(lineage_id, []).append(
                 (is_running, seq, created_ts, updated_ts, cid)
             )
@@ -1161,15 +1197,23 @@ def find_superseded_conversations(
         convs, anchor_store
     )
     supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
-    active_cids = {
-        str(conv.get("id") or "").strip()
-        for conv in convs
-        if isinstance(conv, dict)
-        and str(conv.get("id") or "").strip()
-        and not _as_dict(conv.get("annotations")).get("archived")
-    }
+    # 畸形 annotations 無法確認是否已封存，排除於 active_cids 之外以免誤壓制或觸發父對話封存。
+    active_cids: Set[str] = set()
+    for conv in convs:
+        if not isinstance(conv, dict):
+            continue
+        conv_id = str(conv.get("id") or "").strip()
+        if not conv_id:
+            continue
+        conv_ann = _optional_dict(conv.get("annotations"))
+        if conv_ann is not None and not conv_ann.get("archived"):
+            active_cids.add(conv_id)
     transcript_cache: Dict[str, TranscriptSummary] = {}
-    max_epoch = (now_epoch + 300.0) if now_epoch is not None and math.isfinite(now_epoch) else None
+    # 未指定時鐘覆寫時預設採用真實系統時間，確保正式路徑同樣執行未來時間戳防護；非有限值或 bool 直接 fail-closed。
+    now = time.time() if now_epoch is None else now_epoch
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        return []
+    max_epoch = now + 300.0
 
     candidates: List[Dict[str, Any]] = []
     for conv in convs:
@@ -1178,12 +1222,14 @@ def find_superseded_conversations(
         cid = str(conv.get("id") or "").strip()
         if not cid or cid == caller:
             continue
-        ann = _as_dict(conv.get("annotations"))
-        if ann.get("archived"):
+        ann = _optional_dict(conv.get("annotations"))
+        if ann is None or ann.get("archived"):
             continue
-        state = _as_dict(conv.get("state"))
-        run_state = str(state.get("runState") or "RUN_STATE_IDLE")
-        # 絕對不可封存仍在執行中的對話
+        state = _optional_dict(conv.get("state"))
+        if state is None:
+            continue
+        run_state = _validated_run_state(state)
+        # 絕對不可封存仍在執行中、或 state/annotations/runState 畸形而無法確認已停止的對話
         if run_state != "RUN_STATE_IDLE":
             continue
 
@@ -1243,6 +1289,7 @@ def archive_superseded_sessions(
     brain_root: Optional[str] = None,
     anchor_root: Optional[str] = None,
     conversations: Optional[List[Dict[str, Any]]] = None,
+    now_epoch: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     targets = find_superseded_conversations(
         limit=limit,
@@ -1250,6 +1297,7 @@ def archive_superseded_sessions(
         brain_root=brain_root,
         anchor_root=anchor_root,
         conversations=conversations,
+        now_epoch=now_epoch,
     )
     if not targets:
         return []

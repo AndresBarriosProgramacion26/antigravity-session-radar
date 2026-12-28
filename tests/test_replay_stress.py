@@ -330,6 +330,282 @@ class ReplayStateMachineStressTests(unittest.TestCase):
             )
             self.assertEqual(res_future, {"ok": False, "reason": "FUTURE_SUPERSESSION_TIMESTAMP"})
 
+    def test_default_clock_future_skew_protection_without_override(self) -> None:
+        # 刻意不傳入 now_epoch 亦不覆寫 time.time，直接驗證正式路徑（CLI / Hook）對未來時間戳的防護
+        t_parent_old = datetime(2026, 12, 26, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+        t_relay = datetime(2026, 12, 26, 10, 10, 0, tzinfo=timezone.utc).timestamp()
+        t_parent_react = datetime(2026, 12, 26, 10, 30, 0, tzinfo=timezone.utc).timestamp()
+        t_future = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+
+            # 1. relay.created_at 在 2099 年
+            skey_rel = rp.session_key_for_cid("p-future-rel")
+            _write_json(
+                os.path.join(anc, ".relays", f"relay-{skey_rel}.json"),
+                {"source_cid": "p-future-rel", "spawned_cid": "c-ok", "created_at": t_future},
+            )
+            _write_transcript(
+                brain,
+                "p-future-rel",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso(t_parent_old), "content": "orig"}],
+            )
+
+            # 2. 正常 relay，但子對話 transcript 在 2099 年且父對話已在正常時間重啟
+            skey_child = rp.session_key_for_cid("p-future-child")
+            _write_json(
+                os.path.join(anc, ".relays", f"relay-{skey_child}.json"),
+                {"source_cid": "p-future-child", "spawned_cid": "c-future", "created_at": t_relay},
+            )
+            _write_transcript(
+                brain,
+                "p-future-child",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso(t_parent_react), "content": "back"}],
+            )
+            _write_transcript(
+                brain,
+                "c-future",
+                [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso(t_future), "content": "skewed"}],
+            )
+
+            convs = [
+                {"id": "p-future-rel", "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_parent_old)}},
+                {"id": "c-ok", "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_relay)}},
+                {"id": "p-future-child", "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_parent_react)}},
+                {"id": "c-future", "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_future)}},
+                {
+                    "id": "lin-normal",
+                    "metadata": {"createTime": _iso(t_parent_old), "tags": ["lineage:lin-default-clock"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_parent_old)},
+                },
+                {
+                    "id": "lin-future-tip",
+                    "metadata": {"createTime": _iso(t_future), "tags": ["lineage:lin-default-clock"]},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_future)},
+                },
+            ]
+
+            update_calls: list[dict] = []
+
+            def fake_rpc(method: str, payload: dict, **kwargs):
+                cid_arg = payload.get("conversationId")
+                if method == "UpdateConversation":
+                    update_calls.append(payload)
+                    return {"conversation": {"id": cid_arg, "annotations": {"archived": True}}}
+                if method == "GetConversation":
+                    if cid_arg in ("c-ok", "c-future"):
+                        return {"conversation": {"id": cid_arg, "annotations": {"archived": False}}}
+                    return {
+                        "conversation": {
+                            "id": cid_arg,
+                            "annotations": {"archived": False},
+                            "state": {"runState": "RUN_STATE_IDLE"},
+                        }
+                    }
+                raise AssertionError(f"unexpected RPC {method}")
+
+            with mock.patch.object(rp, "call_conversation_rpc", side_effect=fake_rpc):
+                self.assertEqual(
+                    rp.find_superseded_conversations(
+                        caller_cid="self",
+                        brain_root=brain,
+                        anchor_root=anc,
+                        conversations=convs,
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    rp.archive_superseded_sessions(
+                        caller_cid="self",
+                        brain_root=brain,
+                        anchor_root=anc,
+                        conversations=convs,
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    rp.archive_after_stop_worker(
+                        "p-future-rel",
+                        "c-ok",
+                        brain_root=brain,
+                        anchor_root=anc,
+                    ),
+                    {"ok": False, "reason": "FUTURE_SUPERSESSION_TIMESTAMP"},
+                )
+                self.assertEqual(
+                    rp.archive_after_stop_worker(
+                        "p-future-child",
+                        "c-future",
+                        brain_root=brain,
+                        anchor_root=anc,
+                    ),
+                    {"ok": False, "reason": "REACTIVATED_BY_USER"},
+                )
+
+                # 明確傳入非有限值或 bool 時必須 fail-closed，不得解除上限
+                for bad_now in (float("nan"), float("inf"), float("-inf"), True):
+                    self.assertEqual(
+                        rp.find_superseded_conversations(
+                            caller_cid="self",
+                            brain_root=brain,
+                            anchor_root=anc,
+                            conversations=convs,
+                            now_epoch=bad_now,  # type: ignore[arg-type]
+                        ),
+                        [],
+                    )
+                    self.assertEqual(
+                        rp.archive_after_stop_worker(
+                            "p-future-rel",
+                            "c-ok",
+                            brain_root=brain,
+                            anchor_root=anc,
+                            now_epoch=bad_now,  # type: ignore[arg-type]
+                        ),
+                        {"ok": False, "reason": "INVALID_NOW_EPOCH"},
+                    )
+
+            self.assertEqual(update_calls, [])
+
+    def test_malformed_state_and_annotations_fail_closed_without_archival(self) -> None:
+        t_parent_old = datetime(2026, 12, 26, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+        t_relay = datetime(2026, 12, 26, 10, 10, 0, tzinfo=timezone.utc).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+
+            skey = rp.session_key_for_cid("p-mal")
+            _write_json(
+                os.path.join(anc, ".relays", f"relay-{skey}.json"),
+                {"source_cid": "p-mal", "spawned_cid": "c-ok", "created_at": t_relay},
+            )
+            skey_bad_child = rp.session_key_for_cid("p-bad-child")
+            _write_json(
+                os.path.join(anc, ".relays", f"relay-{skey_bad_child}.json"),
+                {"source_cid": "p-bad-child", "spawned_cid": "c-bad-ann", "created_at": t_relay},
+            )
+
+            # 1. archive_after_stop_worker：畸形 state、runState、annotations（父與子）皆禁止觸發 UpdateConversation
+            bad_states = ("corrupt-state", ["RUN_STATE_RUNNING"], [], 123, False, True)
+            bad_run_states = ([], False, True, 0, {})
+            bad_annotations = ("bad-ann", ["archived"], [], 123, False, True)
+
+            def run_worker_case(child_conv: dict, src_conv: dict) -> tuple[dict, list[dict]]:
+                updates: list[dict] = []
+
+                def fake_rpc(method: str, payload: dict, **kwargs):
+                    cid_arg = payload.get("conversationId")
+                    if method == "UpdateConversation":
+                        updates.append(payload)
+                        return {"conversation": {"id": cid_arg, "annotations": {"archived": True}}}
+                    if method == "GetConversation":
+                        return {"conversation": child_conv if cid_arg == "c-ok" else src_conv}
+                    raise AssertionError(f"unexpected RPC {method}")
+
+                with mock.patch.object(rp, "call_conversation_rpc", side_effect=fake_rpc):
+                    res = rp.archive_after_stop_worker("p-mal", "c-ok", brain_root=brain, anchor_root=anc)
+                return res, updates
+
+            ok_child = {"id": "c-ok", "annotations": {"archived": False}}
+            for bad_state in bad_states:
+                res, updates = run_worker_case(ok_child, {"id": "p-mal", "annotations": {"archived": False}, "state": bad_state})
+                self.assertEqual(res, {"ok": False, "reason": "INVALID_SOURCE_STATE"})
+                self.assertEqual(updates, [])
+
+            for bad_rs in bad_run_states:
+                res, updates = run_worker_case(
+                    ok_child,
+                    {"id": "p-mal", "annotations": {"archived": False}, "state": {"runState": bad_rs}},
+                )
+                self.assertEqual(res, {"ok": False, "reason": "INVALID_SOURCE_STATE"})
+                self.assertEqual(updates, [])
+
+            for bad_ann in bad_annotations:
+                res_src, updates_src = run_worker_case(
+                    ok_child,
+                    {"id": "p-mal", "annotations": bad_ann, "state": {"runState": "RUN_STATE_IDLE"}},
+                )
+                self.assertEqual(res_src, {"ok": False, "reason": "INVALID_SOURCE_ANNOTATIONS"})
+                self.assertEqual(updates_src, [])
+
+                res_child, updates_child = run_worker_case(
+                    {"id": "c-ok", "annotations": bad_ann},
+                    {"id": "p-mal", "annotations": {"archived": False}, "state": {"runState": "RUN_STATE_IDLE"}},
+                )
+                self.assertEqual(res_child, {"ok": False, "reason": "INVALID_CHILD_ANNOTATIONS"})
+                self.assertEqual(updates_child, [])
+
+            # 省略欄位或 None / 空字串 runState 仍維持原本預設為 IDLE 的相容行為
+            for valid_src in (
+                {"id": "p-mal"},
+                {"id": "p-mal", "state": None},
+                {"id": "p-mal", "state": {}},
+                {"id": "p-mal", "state": {"runState": None}},
+                {"id": "p-mal", "state": {"runState": ""}},
+            ):
+                res_ok, updates_ok = run_worker_case(ok_child, valid_src)
+                self.assertEqual(res_ok, {"ok": True, "cid": "p-mal", "archived": True, "dry_run": False})
+                self.assertEqual(len(updates_ok), 1)
+
+            # 2. find_superseded_conversations / archive_superseded_sessions：畸形父狀態、子 annotations 與 lineage tip 皆 fail-closed
+            bad_parent_convs = [
+                {"id": "p-mal", "annotations": {"archived": False}, "state": bad_state}
+                for bad_state in bad_states
+            ] + [
+                {"id": "p-mal", "annotations": {"archived": False}, "state": {"runState": bad_rs}}
+                for bad_rs in bad_run_states
+            ] + [
+                {"id": "p-mal", "annotations": bad_ann, "state": {"runState": "RUN_STATE_IDLE"}}
+                for bad_ann in bad_annotations
+            ]
+            for bad_parent in bad_parent_convs:
+                convs = [bad_parent, {"id": "c-ok", "state": {"runState": "RUN_STATE_IDLE"}}]
+                self.assertEqual(
+                    rp.find_superseded_conversations(
+                        caller_cid="self",
+                        brain_root=brain,
+                        anchor_root=anc,
+                        conversations=convs,
+                    ),
+                    [],
+                )
+
+            # 子對話 annotations 畸形時不得被列入 active_cids 去壓制／封存父對話
+            convs_bad_child = [
+                {"id": "p-bad-child", "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_parent_old)}},
+                {"id": "c-bad-ann", "annotations": "bad-ann", "state": {"runState": "RUN_STATE_IDLE"}},
+            ]
+            # lineage 較高序號節點 annotations 畸形時不得當選 tip 而導致正常成員被封存
+            convs_bad_tip = [
+                {
+                    "id": "lin-good-member",
+                    "metadata": {"createTime": _iso(t_parent_old), "tags": ["lineage:lin-bad-ann"]},
+                    "annotations": {"title": "Task · 續 #1"},
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_parent_old)},
+                },
+                {
+                    "id": "lin-bad-tip",
+                    "metadata": {"createTime": _iso(t_relay), "tags": ["lineage:lin-bad-ann"]},
+                    "annotations": "bad-ann",
+                    "state": {"runState": "RUN_STATE_IDLE", "updateTime": _iso(t_relay)},
+                },
+            ]
+            with mock.patch.object(rp, "call_conversation_rpc", side_effect=AssertionError("must not call RPC")):
+                self.assertEqual(
+                    rp.archive_superseded_sessions(
+                        caller_cid="self",
+                        brain_root=brain,
+                        anchor_root=anc,
+                        conversations=convs_bad_child + convs_bad_tip,
+                    ),
+                    [],
+                )
+
     def test_stale_lock_files_and_orphaned_operations_journals(self) -> None:
         now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc).timestamp()
         iso_recent = _iso(now - 300)
