@@ -147,6 +147,133 @@ class ThreePieceHarnessBenchmarkTests(unittest.TestCase):
         self.assertTrue(result["enabled"])
         self.assertFalse(result["reviewlatch"]["ok"])
 
+    def test_hook_fast_path_rejects_empty_invalid_and_non_object_stdout(self) -> None:
+        cases = [
+            ("", ValueError),
+            ("   \n", ValueError),
+            ("{not-json", json.JSONDecodeError),
+            ("[]", ValueError),
+        ]
+        for stdout, expected_exc in cases:
+            proc = subprocess.CompletedProcess(["python3"], 0, stdout=stdout, stderr="")
+            with self.subTest(stdout=stdout), mock.patch.object(bench.subprocess, "run", return_value=proc):
+                with self.assertRaises(expected_exc):
+                    bench._run_hook_fast_path("dummy_hook.py", "/tmp/anchors", "cid-1", "SessionStart")
+
+    def test_live_sibling_checks_record_errors_and_continue_cleanly(self) -> None:
+        cases = [
+            ("os_error", OSError("bun not found")),
+            ("called_process_error", subprocess.CalledProcessError(1, ["cmd"], stderr="boom detail")),
+            ("timeout", subprocess.TimeoutExpired(["cmd"], 15)),
+            ("bad_json", subprocess.CompletedProcess(["cmd"], 0, stdout="{invalid", stderr="")),
+            ("non_object_json", subprocess.CompletedProcess(["cmd"], 0, stdout="[]", stderr="")),
+        ]
+        for label, outcome in cases:
+            def fake_run(cmd, _outcome=outcome, **kwargs):
+                if "anchor.py" in cmd[2]:
+                    if isinstance(_outcome, BaseException):
+                        raise _outcome
+                    return _outcome
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"schemaVersion": 1, "relayMode": "idle", "idleReason": "clean"}),
+                    stderr="",
+                )
+
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                bench.subprocess, "run", side_effect=fake_run
+            ):
+                result = bench._run_live_sibling_checks(tmp, "rel/cg", "rel/rl")
+                self.assertTrue(result["enabled"])
+                self.assertFalse(result["compaction_guard"]["ok"])
+                self.assertIn("error", result["compaction_guard"])
+                # 確認單一 sibling 例外不會中斷另一個 sibling 的驗證結果。
+                self.assertTrue(result["reviewlatch"]["ok"])
+
+        buf = io.StringIO()
+        with mock.patch.object(
+            bench.subprocess,
+            "run",
+            side_effect=lambda cmd, **kw: (
+                (_ for _ in ()).throw(OSError("missing bun"))
+                if "cli.ts" in cmd[2]
+                else subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"decision": "stop"} if "Stop" in kw.get("input", "") else {}), stderr="")
+            ),
+        ), redirect_stdout(buf):
+            exit_code = bench.main(
+                ["--chains", "2", "--generations", "2", "--iterations", "1", "--reviewlatch-dir", "rel/rl", "--json"]
+            )
+        self.assertEqual(exit_code, 1)
+        report = json.loads(buf.getvalue())
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["sibling_integration"]["reviewlatch"]["ok"])
+        self.assertIn("missing bun", report["sibling_integration"]["reviewlatch"]["error"])
+
+    def test_benchmark_isolates_extra_gate_regex_env(self) -> None:
+        key = "AGY_SESSION_RADAR_EXTRA_GATE_REGEX"
+        # 預設值設為全匹配正則，若未隔離會讓所有合成會話被誤判為 BLOCKED_GATE。
+        with mock.patch.dict(os.environ, {key: ".*"}, clear=False):
+            report = bench.run_benchmark(
+                bench.HarnessWorkloadConfig(chains=2, generations_per_chain=2, iterations=1)
+            )
+            self.assertEqual(os.environ.get(key), ".*")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["layer2_session_radar"]["state_classification_accuracy"], 1.0)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(key, None)
+            bench.run_benchmark(
+                bench.HarnessWorkloadConfig(chains=2, generations_per_chain=2, iterations=1)
+            )
+            self.assertNotIn(key, os.environ)
+
+    def test_classification_accuracy_is_fractional_and_handles_empty_expected(self) -> None:
+        cfg = bench.HarnessWorkloadConfig(chains=2, generations_per_chain=2, iterations=1)
+        orig_audit = bench.rp.audit_sessions
+        orig_build = bench._build_synthetic_workload
+        captured_expected = {}
+
+        def capture_expected(*args, **kwargs):
+            result = orig_build(*args, **kwargs)
+            captured_expected.clear()
+            captured_expected.update(result[4])
+            return result
+
+        def flip_one_expected(*args, **kwargs):
+            items, extra = orig_audit(*args, **kwargs)
+            flipped = []
+            changed = False
+            for item in items:
+                # 須鎖定 expected_states 內的葉節點，避免翻到未列入評分的已重新啟用父節點。
+                if not changed and item.cid in captured_expected and item.category == "DONE":
+                    item = mock.Mock(cid=item.cid, category="WAITING_USER")
+                    changed = True
+                flipped.append(item)
+            self.assertTrue(changed, "expected at least one DONE session in expected_states")
+            return flipped, extra
+
+        with mock.patch.object(bench, "_build_synthetic_workload", side_effect=capture_expected), mock.patch.object(
+            bench.rp, "audit_sessions", side_effect=flip_one_expected
+        ), mock.patch.object(bench.rp, "select_targets", return_value=[]):
+            report = bench.run_benchmark(cfg)
+        l2 = report["layer2_session_radar"]
+        self.assertFalse(report["ok"])
+        self.assertEqual(len(l2["state_mismatches"]), 1)
+        # 驗證單筆錯判時回報 matched/total 分數，而非直接歸零。
+        expected_total = len(captured_expected)
+        self.assertGreater(l2["state_classification_accuracy"], 0.0)
+        self.assertLess(l2["state_classification_accuracy"], 1.0)
+        self.assertAlmostEqual(l2["state_classification_accuracy"], (expected_total - 1) / expected_total)
+
+        def empty_expected(*args, **kwargs):
+            brain, cfg_root, anchors, convs, _exp, sup, react = orig_build(*args, **kwargs)
+            return brain, cfg_root, anchors, convs, {}, sup, react
+
+        with mock.patch.object(bench, "_build_synthetic_workload", side_effect=empty_expected):
+            empty_report = bench.run_benchmark(cfg)
+        self.assertEqual(empty_report["layer2_session_radar"]["state_classification_accuracy"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

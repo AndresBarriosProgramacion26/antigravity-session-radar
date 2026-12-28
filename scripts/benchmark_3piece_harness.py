@@ -308,6 +308,23 @@ def _evaluate_reviewlatch_synthetic_scenarios() -> Dict[str, Any]:
     return {"total": len(scenarios), "passed": passed, "details": details}
 
 
+_SIBLING_CHECK_ERRORS = (
+    OSError,
+    subprocess.CalledProcessError,
+    subprocess.TimeoutExpired,
+    json.JSONDecodeError,
+    ValueError,
+)
+
+
+def _format_sibling_error(exc: BaseException) -> str:
+    if isinstance(exc, subprocess.CalledProcessError):
+        detail = " ".join((exc.stderr or "").strip().split())
+        if detail:
+            return f"{type(exc).__name__}: {exc} ({detail[:200]})"
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _run_hook_fast_path(hook_script: str, anc_root: str, cid: str, event_name: str) -> Tuple[float, Dict[str, Any]]:
     env = dict(os.environ, COMPACTION_GUARD_ANCHOR_ROOT=anc_root)
     payload = json.dumps({"hookEventName": event_name, "conversationId": cid})
@@ -322,7 +339,14 @@ def _run_hook_fast_path(hook_script: str, anc_root: str, cid: str, event_name: s
         check=True,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return elapsed_ms, json.loads(proc.stdout.strip() or "{}")
+    # 不可將空白 stdout 補成 {}，否則 SessionStart Hook 漏輸出也會被誤判通過。
+    raw_stdout = proc.stdout.strip()
+    if not raw_stdout:
+        raise ValueError(f"{event_name} hook emitted empty stdout")
+    parsed = json.loads(raw_stdout)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{event_name} hook emitted non-object JSON: {type(parsed).__name__}")
+    return elapsed_ms, parsed
 
 
 def _run_live_sibling_checks(
@@ -349,21 +373,31 @@ def _run_live_sibling_checks(
             f.write(note)
         env = dict(os.environ, COMPACTION_GUARD_ANCHOR_ROOT=store)
         t0 = time.perf_counter()
-        proc = subprocess.run(
-            [sys.executable, "-B", anchor_py, "write", "--workspace", ws, "--file", note_path],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-            check=True,
-        )
-        cg_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        saved = json.loads(proc.stdout)
-        sibling_results["compaction_guard"] = {
-            "ok": saved.get("ok") is True,
-            "revision": saved.get("revision"),
-            "latency_ms": cg_ms,
-        }
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-B", anchor_py, "write", "--workspace", ws, "--file", note_path],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+                check=True,
+            )
+            cg_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            saved = json.loads(proc.stdout)
+            if not isinstance(saved, dict):
+                raise ValueError(f"Expected JSON object, got {type(saved).__name__}")
+            sibling_results["compaction_guard"] = {
+                "ok": saved.get("ok") is True,
+                "revision": saved.get("revision"),
+                "latency_ms": cg_ms,
+            }
+        except _SIBLING_CHECK_ERRORS as exc:
+            # 捕捉單一跨倉檢查例外並寫入報告，讓 --json 呼叫端仍能取得結構化失敗內容與非零結束碼。
+            sibling_results["compaction_guard"] = {
+                "ok": False,
+                "error": _format_sibling_error(exc),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
 
     if reviewlatch_dir:
         # 先轉為絕對路徑再組裝參數，避免 subprocess 切換 cwd 後相對路徑被重複前綴。
@@ -372,27 +406,37 @@ def _run_live_sibling_checks(
         cfg_file = os.path.join(rl_dir, "examples", "reviewlatch.json")
         snap_file = os.path.join(rl_dir, "examples", "ready.json")
         t0 = time.perf_counter()
-        hp = subprocess.run(
-            ["bun", "--no-env-file", cli_ts, "handoff-plan", "--snapshot", snap_file, "--config", cfg_file, "--auto-continue", "--json"],
-            cwd=rl_dir,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=True,
-        )
-        rl_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        hp_doc = json.loads(hp.stdout)
-        # 錯誤 payload 也會帶 schemaVersion: 1，因此需同時排除 error 並確認 relayMode。
-        sibling_results["reviewlatch"] = {
-            "ok": (
-                hp_doc.get("schemaVersion") == 1
-                and "error" not in hp_doc
-                and hp_doc.get("relayMode") in ("idle", "continue")
-            ),
-            "relayMode": hp_doc.get("relayMode"),
-            "idleReason": hp_doc.get("idleReason"),
-            "latency_ms": rl_ms,
-        }
+        try:
+            hp = subprocess.run(
+                ["bun", "--no-env-file", cli_ts, "handoff-plan", "--snapshot", snap_file, "--config", cfg_file, "--auto-continue", "--json"],
+                cwd=rl_dir,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            rl_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            hp_doc = json.loads(hp.stdout)
+            if not isinstance(hp_doc, dict):
+                raise ValueError(f"Expected JSON object, got {type(hp_doc).__name__}")
+            # 錯誤 payload 也會帶 schemaVersion: 1，因此需同時排除 error 並確認 relayMode。
+            sibling_results["reviewlatch"] = {
+                "ok": (
+                    hp_doc.get("schemaVersion") == 1
+                    and "error" not in hp_doc
+                    and hp_doc.get("relayMode") in ("idle", "continue")
+                ),
+                "relayMode": hp_doc.get("relayMode"),
+                "idleReason": hp_doc.get("idleReason"),
+                "latency_ms": rl_ms,
+            }
+        except _SIBLING_CHECK_ERRORS as exc:
+            # 與 Compaction Guard 分開捕捉，確保其中一個失敗時另一個仍會完成驗證與輸出。
+            sibling_results["reviewlatch"] = {
+                "ok": False,
+                "error": _format_sibling_error(exc),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
 
     return sibling_results
 
@@ -411,18 +455,24 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
         scan_latencies_ms: List[float] = []
         audit_items: List[Any] = []
         now_epoch = 1798460000.0
-        for _ in range(max(1, cfg.iterations)):
-            t0 = time.perf_counter()
-            audit_items, _ = rp.audit_sessions(
-                conversations=conversations,
-                limit=max(80, len(conversations) + 10),
-                brain_root=brain,
-                config_root=antigravity_cfg,
-                anchor_root=anchors,
-                now_epoch=now_epoch,
-                max_age_hours=72.0,
-            )
-            scan_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        # 暫時移除環境中的自訂閘門正則，避免本機規則汙染合成基準的期望分類結果。
+        prev_extra_gate = os.environ.pop("AGY_SESSION_RADAR_EXTRA_GATE_REGEX", None)
+        try:
+            for _ in range(max(1, cfg.iterations)):
+                t0 = time.perf_counter()
+                audit_items, _ = rp.audit_sessions(
+                    conversations=conversations,
+                    limit=max(80, len(conversations) + 10),
+                    brain_root=brain,
+                    config_root=antigravity_cfg,
+                    anchor_root=anchors,
+                    now_epoch=now_epoch,
+                    max_age_hours=72.0,
+                )
+                scan_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            if prev_extra_gate is not None:
+                os.environ["AGY_SESSION_RADAR_EXTRA_GATE_REGEX"] = prev_extra_gate
 
         classified = {item.cid: item.category for item in audit_items}
         state_mismatches = {
@@ -447,6 +497,10 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
         rl_summary = _evaluate_reviewlatch_synthetic_scenarios()
         sibling = _run_live_sibling_checks(tmp, cfg.compaction_guard_dir, cfg.reviewlatch_dir)
 
+        total_expected = len(expected_states)
+        matched_states = total_expected - len(state_mismatches)
+        # 改用真實命中比例計算準確率（無期望樣本時為 0.0），避免部分錯判直接崩為 0.0 而失真。
+        classification_accuracy = (matched_states / total_expected) if total_expected > 0 else 0.0
         total_conversations = len(conversations)
         p50_ms = _percentile(scan_latencies_ms, 0.50)
         p95_ms = _percentile(scan_latencies_ms, 0.95)
@@ -488,7 +542,7 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
             "layer2_session_radar": {
                 "scan_latency_p50_ms": p50_ms,
                 "scan_latency_p95_ms": p95_ms,
-                "state_classification_accuracy": 1.0 if not state_mismatches else 0.0,
+                "state_classification_accuracy": classification_accuracy,
                 "state_mismatches": state_mismatches,
                 "superseded_ancestors_collapsed": len(expected_superseded) - len(superseded_leaks),
                 "superseded_leaks": superseded_leaks,
