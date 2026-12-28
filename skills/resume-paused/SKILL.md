@@ -30,6 +30,11 @@ Run `resume_paused.py` with `--scan`:
 python3 "$RADAR_PY" --scan
 ```
 
+- **手機極簡戰報模式（Mobile Brief Mode，<= 15 行）**：當使用者在手機或窄螢幕快速巡檢，加上 `--mobile` 輸出固定 15 行以內的精簡戰報，依序摘要「進行中 / 待驗收 / 卡住」項目並於底部附上可直接複製的一鍵續跑指令：
+  ```bash
+  python3 "$RADAR_PY" --scan --mobile
+  ```
+
 Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--scan` stays `< 200 ms`):
 
 ```bash

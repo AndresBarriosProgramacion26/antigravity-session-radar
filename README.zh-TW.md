@@ -6,7 +6,7 @@
 
 **以亞秒級確定性狀態機掃描、安全閘門平行續跑與 `O(1)` 背景自動封存，徹底消除 Antigravity 多視窗對話清查的 Token 暴衝與側邊欄堆積。**
 
-[English](README.md) · [技術架構文件](TECHNICAL.md) · [Skill 規格](skills/resume-paused/SKILL.md)
+[English](README.md) · [技術架構文件](TECHNICAL.md) · [Skill 規格](skills/resume-paused/SKILL.md) · [貢獻指南](CONTRIBUTING.md)
 
 ## ELI5（白話說清楚解決什麼痛點）
 
@@ -25,7 +25,15 @@
 | 累計探索輸入 Tokens | ~512 萬 input tokens | **0 探索 tokens**（輸出 < 2 KB 摘要） | **接近 100% 消除** |
 | 已交棒舊父對話清理 | 人工逐筆封存 | **`< 1 ms` `Stop` / `SessionStart` 自動背景封存** | 側邊欄零堆積 |
 
+<p align="center">
+  <img src="assets/hero-radar-flow.svg" alt="Antigravity Session Radar 架構與多輪 LLM 翻查對照圖" width="100%" />
+</p>
+
 ## 30 秒離線體驗（免安裝外部套件、免啟動 Antigravity）
+
+<p align="center">
+  <img src="assets/radar-demo.gif" alt="Antigravity Session Radar 65 筆合成對話離線終端機示範" width="100%" />
+</p>
 
 僅需 Python 3.9+ 標準函式庫，無任何第三方依賴：
 
@@ -33,6 +41,7 @@
 git clone https://github.com/sunpochin/antigravity-session-radar.git
 cd antigravity-session-radar
 python3 scripts/demo.py
+python3 scripts/demo.py --mobile   # 手機極簡戰報模式（<=15 行：進行中／待驗收／卡住＋一鍵續跑指令）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 

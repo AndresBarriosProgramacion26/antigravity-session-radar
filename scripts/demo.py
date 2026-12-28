@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import time
+from typing import List, Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -28,10 +29,11 @@ def _write_transcript(brain_root: str, cid: str, events: list) -> None:
             f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
 
-def main(argv: list | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Offline synthetic benchmark for Antigravity Session Radar.")
     parser.add_argument("--enrich", action="store_true", help="Run read-only cross-layer enrichment in synthetic workspace.")
     parser.add_argument("--export-svg", default="", help="Optional path to write synthetic fleet overview SVG.")
+    parser.add_argument("--mobile", action="store_true", help="Print the <=15-line mobile brief mode instead of the full table.")
     args = parser.parse_args(argv)
 
     now = 1798280000.0
@@ -207,24 +209,27 @@ def main(argv: list | None = None) -> int:
             with open(args.export_svg, "w", encoding="utf-8") as svg_f:
                 svg_f.write(re_enrich.render_fleet_svg(items, stats, elapsed_ms))
 
-        print(rp.format_markdown_report(items, stats, elapsed_ms, include_done=False))
-        if args.enrich:
-            enriched_active = [
-                f"`{it.cid[:8]}` drift={en_map.get(it.cid, {}).get('anchor_git_drift')}"
-                for it in items
-                if it.category != "DONE"
-            ]
-            print(f"\nCross-layer enrichment attached ({len(enriched_active)} active): " + ", ".join(enriched_active))
-        print(
-            f"\nSafe auto-resume targets selected ({len(targets)}): "
-            + ", ".join(f"`{t.cid[:8]}` ({t.category})" for t in targets)
-        )
-        if skipped_collisions:
+        if args.mobile:
+            print(rp.format_mobile_brief(items, stats, elapsed_ms))
+        else:
+            print(rp.format_markdown_report(items, stats, elapsed_ms, include_done=False))
+            if args.enrich:
+                enriched_active = [
+                    f"`{it.cid[:8]}` drift={en_map.get(it.cid, {}).get('anchor_git_drift')}"
+                    for it in items
+                    if it.category != "DONE"
+                ]
+                print(f"\nCross-layer enrichment attached ({len(enriched_active)} active): " + ", ".join(enriched_active))
             print(
-                f"Worktree collisions held back ({len(skipped_collisions)}): "
-                + ", ".join(f"`{s['cid'][:8]}` ({s['skipped_reason']})" for s in skipped_collisions)
+                f"\nSafe auto-resume targets selected ({len(targets)}): "
+                + ", ".join(f"`{t.cid[:8]}` ({t.category})" for t in targets)
             )
-        print("Protected from blind auto-resume: `9c15d883` (WAITING_USER), `d302a119` (BLOCKED_GATE)")
+            if skipped_collisions:
+                print(
+                    f"Worktree collisions held back ({len(skipped_collisions)}): "
+                    + ", ".join(f"`{s['cid'][:8]}` ({s['skipped_reason']})" for s in skipped_collisions)
+                )
+            print("Protected from blind auto-resume: `9c15d883` (WAITING_USER), `d302a119` (BLOCKED_GATE)")
     return 0
 
 
