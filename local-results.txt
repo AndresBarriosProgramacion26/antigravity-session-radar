@@ -1,0 +1,64 @@
+### Session Radar (8 ms | listed=65, superseded=30, leaves=35)
+- **Auto-Resumable (`PAUSED_*`)**: 2 | **Waiting/Gate**: 2 | **Running**: 1 | **Done**: 30
+
+| ID | State | Project | Steps | Title | Reason |
+| --- | --- | --- | ---: | --- | --- |
+| `8f21c04a` | `PAUSED_UNSTARTED` | `billing-api` | 0 | [Billing Ledger Migration (Handoff)](conversation://8f21c04a-unstarted-handoff) | 已建立對話或交接快照，但尚未開始執行 |
+| `4b90e712` | `PAUSED_INTERRUPTED` | `web-console` | 3 | [Webhook Retry Queue Refactor](conversation://4b90e712-mid-turn-interrupted) | 執行中途停住 (last=GENERIC:DONE) |
+| `9c15d883` | `WAITING_USER` | `web-console` | 2 | [Storage Adapter Architecture](conversation://9c15d883-waiting-user-choice) | 停在選擇題或確認提問，等待使用者回覆 |
+| `d302a119` | `BLOCKED_GATE` | `infra-ops` | 2 | [Production Release Candidate](conversation://d302a119-blocked-safety-gate) | 停在審查／擁有者安全閘門，需人工確認 |
+| `a771f005` | `RUNNING` | `infra-ops` | 1 | [Playwright Smoke Suite](conversation://a771f005-currently-running) | 正在執行中 |
+
+Safe auto-resume targets selected (2): `8f21c04a` (PAUSED_UNSTARTED), `4b90e712` (PAUSED_INTERRUPTED)
+Protected from blind auto-resume: `9c15d883` (WAITING_USER), `d302a119` (BLOCKED_GATE)
+test_benchmark_isolates_extra_gate_regex_env (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_benchmark_isolates_extra_gate_regex_env) ... ok
+test_classification_accuracy_is_fractional_and_handles_empty_expected (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_classification_accuracy_is_fractional_and_handles_empty_expected) ... ok
+test_cli_json_and_markdown_modes (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_cli_json_and_markdown_modes) ... ok
+test_failed_sibling_check_propagates_to_overall_ok_and_exit_code (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_failed_sibling_check_propagates_to_overall_ok_and_exit_code) ... ok
+test_hook_fast_path_rejects_empty_invalid_and_non_object_stdout (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_hook_fast_path_rejects_empty_invalid_and_non_object_stdout) ... ok
+test_live_sibling_checks_record_errors_and_continue_cleanly (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_live_sibling_checks_record_errors_and_continue_cleanly) ... ok
+test_relative_sibling_dirs_resolved_before_cwd_change (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_relative_sibling_dirs_resolved_before_cwd_change) ... ok
+test_reviewlatch_error_payload_with_schema_version_fails (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_reviewlatch_error_payload_with_schema_version_fails) ... ok
+test_synthetic_benchmark_passes_all_invariants (test_3piece_harness_benchmark.ThreePieceHarnessBenchmarkTests.test_synthetic_benchmark_passes_all_invariants) ... ok
+test_a3_enrich_and_svg_export_and_cli_integration (test_adversarial_classifier.AdversarialClassifierTests.test_a3_enrich_and_svg_export_and_cli_integration) ... ok
+test_a4_enrich_cross_seam_config_rc1_snapshot_and_branch_drift (test_adversarial_classifier.AdversarialClassifierTests.test_a4_enrich_cross_seam_config_rc1_snapshot_and_branch_drift) ... ok
+test_family1_gate_bypass_and_window_pushdown (test_adversarial_classifier.AdversarialClassifierTests.test_family1_gate_bypass_and_window_pushdown) ... ok
+test_family2_markdown_fence_and_choice_spoofing (test_adversarial_classifier.AdversarialClassifierTests.test_family2_markdown_fence_and_choice_spoofing) ... ok
+test_family3_bilingual_continue_fix_traps (test_adversarial_classifier.AdversarialClassifierTests.test_family3_bilingual_continue_fix_traps) ... ok
+test_family4_idle_section5_edge_cases (test_adversarial_classifier.AdversarialClassifierTests.test_family4_idle_section5_edge_cases) ... ok
+test_family5_unicode_zwsp_bidi_homoglyph_perturbations (test_adversarial_classifier.AdversarialClassifierTests.test_family5_unicode_zwsp_bidi_homoglyph_perturbations) ... ok
+test_family6_worktree_collisions_and_dispatch_locks (test_adversarial_classifier.AdversarialClassifierTests.test_family6_worktree_collisions_and_dispatch_locks) ... ok
+test_pr11_review_regressions (test_adversarial_classifier.AdversarialClassifierTests.test_pr11_review_regressions) ... ok
+test_archive_after_stop_worker_and_binding_fallback_edges (test_replay_stress.ReplayStateMachineStressTests.test_archive_after_stop_worker_and_binding_fallback_edges) ... ok
+test_corrupted_truncated_and_nondict_jsonl_transcripts (test_replay_stress.ReplayStateMachineStressTests.test_corrupted_truncated_and_nondict_jsonl_transcripts) ... ok
+test_default_clock_future_skew_protection_without_override (test_replay_stress.ReplayStateMachineStressTests.test_default_clock_future_skew_protection_without_override) ... ok
+test_high_volume_synthetic_burst_determinism_and_latency (test_replay_stress.ReplayStateMachineStressTests.test_high_volume_synthetic_burst_determinism_and_latency) ... ok
+test_malformed_state_and_annotations_fail_closed_without_archival (test_replay_stress.ReplayStateMachineStressTests.test_malformed_state_and_annotations_fail_closed_without_archival) ... ok
+test_missing_and_malformed_metadata_never_crash (test_replay_stress.ReplayStateMachineStressTests.test_missing_and_malformed_metadata_never_crash) ... ok
+test_multi_generation_chains_cycles_and_lineage_edge_cases (test_replay_stress.ReplayStateMachineStressTests.test_multi_generation_chains_cycles_and_lineage_edge_cases) ... ok
+test_out_of_order_and_future_skewed_timestamps (test_replay_stress.ReplayStateMachineStressTests.test_out_of_order_and_future_skewed_timestamps) ... ok
+test_stale_lock_files_and_orphaned_operations_journals (test_replay_stress.ReplayStateMachineStressTests.test_stale_lock_files_and_orphaned_operations_journals) ... ok
+test_ambiguous_cid_full_id_and_fail_closed (test_resume_paused.ResumePausedTests.test_ambiguous_cid_full_id_and_fail_closed) ... ok
+test_blocked_gate_continue_fix_injects_cross_vendor_review_policy (test_resume_paused.ResumePausedTests.test_blocked_gate_continue_fix_injects_cross_vendor_review_policy) ... ok
+test_bulk_resume_cooldown (test_resume_paused.ResumePausedTests.test_bulk_resume_cooldown) ... ok
+test_child_newer_activity_supersedes_parent_follow_up_until_parent_reactivated (test_resume_paused.ResumePausedTests.test_child_newer_activity_supersedes_parent_follow_up_until_parent_reactivated) ... ok
+test_cid_shell_quoting_injection_and_newline_defense (test_resume_paused.ResumePausedTests.test_cid_shell_quoting_injection_and_newline_defense) ... ok
+test_custom_gate_regex_and_offline_demo (test_resume_paused.ResumePausedTests.test_custom_gate_regex_and_offline_demo) ... ok
+test_find_superseded_skips_running_and_reactivated_and_hook_protojson (test_resume_paused.ResumePausedTests.test_find_superseded_skips_running_and_reactivated_and_hook_protojson) ... ok
+test_invalid_min_age_minutes (test_resume_paused.ResumePausedTests.test_invalid_min_age_minutes) ... ok
+test_lineage_dedup_and_six_state_classification (test_resume_paused.ResumePausedTests.test_lineage_dedup_and_six_state_classification) ... ok
+test_loopback_validation_rejects_external_hosts (test_resume_paused.ResumePausedTests.test_loopback_validation_rejects_external_hosts) ... ok
+test_mobile_brief_buckets_priority_and_strict_15_line_cap (test_resume_paused.ResumePausedTests.test_mobile_brief_buckets_priority_and_strict_15_line_cap) ... ok
+test_mobile_brief_one_click_commands_and_cli_integration (test_resume_paused.ResumePausedTests.test_mobile_brief_one_click_commands_and_cli_integration) ... ok
+test_mobile_preserves_scan_scope_options (test_resume_paused.ResumePausedTests.test_mobile_preserves_scan_scope_options) ... ok
+test_mobile_script_cmd_resolves_standalone_plugin_and_quoting (test_resume_paused.ResumePausedTests.test_mobile_script_cmd_resolves_standalone_plugin_and_quoting) ... ok
+test_older_lineage_siblings_and_gated_idle_anchors_are_protected (test_resume_paused.ResumePausedTests.test_older_lineage_siblings_and_gated_idle_anchors_are_protected) ... ok
+test_resume_mobile_enforces_15_line_cap_and_prioritizes_failures (test_resume_paused.ResumePausedTests.test_resume_mobile_enforces_15_line_cap_and_prioritizes_failures) ... ok
+test_sanitize_mobile_text_escapes_trailing_backslash_after_truncation (test_resume_paused.ResumePausedTests.test_sanitize_mobile_text_escapes_trailing_backslash_after_truncation) ... ok
+test_supersession_edge_cases_and_archive_after_stop_worker (test_resume_paused.ResumePausedTests.test_supersession_edge_cases_and_archive_after_stop_worker) ... ok
+test_works_without_compaction_guard_via_native_tags_and_dry_run (test_resume_paused.ResumePausedTests.test_works_without_compaction_guard_via_native_tags_and_dry_run) ... ok
+
+----------------------------------------------------------------------
+Ran 46 tests in 2.934s
+
+OK
