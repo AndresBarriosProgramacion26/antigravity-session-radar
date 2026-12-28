@@ -861,9 +861,9 @@ class ResumePausedTests(unittest.TestCase):
         # 卡住必須優先保留 BLOCKED_GATE，且標題特殊符號已安全淨化
         self.assertIn("gat-0004", heavy_brief)
         self.assertIn("Run (9) / task", heavy_brief)
-        # 底部兩條一鍵續跑指令必須完整保留
+        # 底部兩條一鍵續跑指令必須完整保留（且使用完整 CID 與 --cid= 格式）
         self.assertIn("--resume`", heavy_lines[-2])
-        self.assertIn("--resume --cid gat-0004 --cross-vendor-review --prompt \"繼續修\"", heavy_lines[-1])
+        self.assertIn('--resume --cid=gat-0004-dddd --cross-vendor-review --prompt "繼續修"', heavy_lines[-1])
 
         # 3. 不平衡負載（進行中為 0、待驗收 1 筆、卡住 12 筆）：剩餘行預算應流向卡住項目
         unbalanced = [self._make_item("done-only-1111", "DONE")] + [
@@ -877,15 +877,15 @@ class ResumePausedTests(unittest.TestCase):
         self.assertIn("🚧 卡住 (12，前 9)", unbal_brief)
 
     def test_mobile_brief_one_click_commands_and_cli_integration(self) -> None:
-        # 1. 只有 WAITING_USER 時提供拍板續跑指令
+        # 1. 只有 WAITING_USER 時提供拍板續跑指令（完整 CID）
         wait_only = [self._make_item("9c15d883-wait", "WAITING_USER")]
         wait_brief = rp.format_mobile_brief(wait_only, {"listed": 1, "superseded_skipped": 0}, 8.0)
-        self.assertIn('--resume --cid 9c15d883 --prompt "<決策>"', wait_brief)
+        self.assertIn('--resume --cid=9c15d883-wait --prompt "<決策>"', wait_brief)
 
-        # 2. 只有 BLOCKED_GATE 時提供授權續修指令
+        # 2. 只有 BLOCKED_GATE 時提供授權續修指令（完整 CID）
         gate_only = [self._make_item("d302a119-gate", "BLOCKED_GATE")]
         gate_brief = rp.format_mobile_brief(gate_only, {"listed": 1, "superseded_skipped": 0}, 8.0)
-        self.assertIn('--resume --cid d302a119 --cross-vendor-review --prompt "繼續修"', gate_brief)
+        self.assertIn('--resume --cid=d302a119-gate --cross-vendor-review --prompt "繼續修"', gate_brief)
 
         # 3. 只有 PAUSED_* 時提供一鍵批次 --resume 指令
         paused_only = [self._make_item("4b90e712-int", "PAUSED_INTERRUPTED")]
@@ -929,6 +929,322 @@ class ResumePausedTests(unittest.TestCase):
         self.assertLessEqual(len(demo_lines), 15)
         self.assertIn("📡 Radar 戰報", demo_lines[0])
         self.assertIn("--resume", demo_lines[-2])
+
+    def test_mobile_script_cmd_resolves_standalone_plugin_and_quoting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            standalone = os.path.join(fake_home, ".gemini", "config", "skills", "resume-paused", "scripts", "resume_paused.py")
+            plugin = os.path.join(fake_home, ".gemini", "config", "plugins", "agy-session-radar", "scripts", "resume_paused.py")
+            spaced = os.path.join(fake_home, "my tools", "it's radar", "resume_paused.py")
+            for p in (standalone, plugin, spaced):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("# stub\n")
+
+            # standalone 安裝必須指向 skills/resume-paused，不得寫死 plugin 路徑
+            cmd_standalone = rp._resolve_default_mobile_script_cmd(
+                script_path=standalone,
+                python_exe="python3",
+                home_dir=fake_home,
+            )
+            self.assertEqual(cmd_standalone, "python3 ~/.gemini/config/skills/resume-paused/scripts/resume_paused.py")
+
+            cmd_plugin = rp._resolve_default_mobile_script_cmd(
+                script_path=plugin,
+                python_exe="python3",
+                home_dir=fake_home,
+            )
+            self.assertEqual(cmd_plugin, "python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py")
+
+            # 含空白與單引號的路徑：~/ 必須留在引號外，後綴交由 shlex.quote 處理並由 /bin/sh 正確展開
+            cmd_spaced = rp._resolve_default_mobile_script_cmd(
+                script_path=spaced,
+                python_exe="python3",
+                home_dir=fake_home,
+            )
+            self.assertTrue(cmd_spaced.startswith("python3 ~/"))
+            self.assertNotIn("'~/", cmd_spaced)
+            script_tok = cmd_spaced.split(" ", 1)[1]
+            # 空 python_exe 或空 sys.executable 皆應安全降級為 "python3"
+            cmd_empty_py = rp._resolve_default_mobile_script_cmd(
+                script_path=spaced,
+                python_exe="",
+                home_dir=fake_home,
+            )
+            self.assertTrue(cmd_empty_py.startswith("python3 ~/"))
+            with mock.patch.object(sys, "executable", ""):
+                cmd_fallback_py = rp._resolve_default_mobile_script_cmd(
+                    script_path=spaced,
+                    python_exe=None,
+                    home_dir=fake_home,
+                )
+            self.assertTrue(cmd_fallback_py.startswith("python3 ~/"))
+            expanded = subprocess.run(
+                ["/bin/sh", "-c", f'HOME="$1"; printf "%s" {script_tok}', "_", fake_home],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertEqual(os.path.realpath(expanded), os.path.realpath(spaced))
+
+            # 家目錄外路徑應回傳安全跳脫的絕對路徑
+            outside = os.path.join(tmp, "outside dir", "resume_paused.py")
+            os.makedirs(os.path.dirname(outside), exist_ok=True)
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("# stub\n")
+            cmd_outside = rp._resolve_default_mobile_script_cmd(
+                script_path=outside,
+                python_exe="/usr/bin/python3",
+                home_dir=fake_home,
+            )
+            self.assertNotIn("~/", cmd_outside)
+            self.assertEqual(os.path.realpath(os.path.expanduser(cmd_outside.split(" ", 1)[1].strip("'"))), os.path.realpath(outside))
+
+            # venv symlink 執行檔不得被 realpath 解析掉
+            venv_dir = os.path.join(fake_home, ".venv", "bin")
+            os.makedirs(venv_dir, exist_ok=True)
+            venv_py = os.path.join(venv_dir, "python")
+            os.symlink(sys.executable, venv_py)
+            cmd_venv = rp._resolve_default_mobile_script_cmd(
+                script_path=standalone,
+                python_exe=venv_py,
+                home_dir=fake_home,
+            )
+            self.assertTrue(cmd_venv.startswith("~/.venv/bin/python "))
+
+            # 指令路徑含換行控制字元時必須 fail-closed，避免撐破 15 行上限
+            bad_cmd_brief = rp.format_mobile_brief(
+                [self._make_item("1111aaaa-ok", "PAUSED_INTERRUPTED")],
+                {"listed": 1, "superseded_skipped": 0},
+                5.0,
+                script_cmd="python3 /tmp/a\nb.py",
+            )
+            self.assertLessEqual(len(bad_cmd_brief.splitlines()), 15)
+            self.assertIn("已略過自動指令", bad_cmd_brief)
+            self.assertNotIn("a\nb", bad_cmd_brief)
+
+    def test_mobile_preserves_scan_scope_options(self) -> None:
+        paused = [self._make_item("4b90e712-old-paused", "PAUSED_INTERRUPTED")]
+        gate = [self._make_item("d302a119-gate-full", "BLOCKED_GATE")]
+
+        with mock.patch.object(rp, "audit_sessions", return_value=([], {"listed": 0, "superseded_skipped": 0})):
+            buf_empty = io.StringIO()
+            with contextlib.redirect_stdout(buf_empty):
+                rc = rp.main(["--scan", "--mobile", "--max-age-hours", "0", "--limit", "200"])
+            self.assertEqual(rc, 0)
+            self.assertIn("--scan --mobile --limit 200 --max-age-hours 0", buf_empty.getvalue())
+
+        with mock.patch.object(rp, "audit_sessions", return_value=(paused + gate, {"listed": 2, "superseded_skipped": 0})):
+            buf_text = io.StringIO()
+            with contextlib.redirect_stdout(buf_text):
+                rc_t = rp.main(["--scan", "--mobile", "--max-age-hours", "1", "--limit", "120"])
+            self.assertEqual(rc_t, 0)
+            out_t = buf_text.getvalue()
+            self.assertIn("--resume --limit 120 --max-age-hours 1", out_t)
+            self.assertIn("--resume --limit 120 --max-age-hours 1 --cid=d302a119-gate-full", out_t)
+
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc_j = rp.main(["--scan", "--mobile", "--json", "--max-age-hours", "1.5", "--limit", "200"])
+            self.assertEqual(rc_j, 0)
+            brief_j = json.loads(buf_json.getvalue())["mobile_brief"]
+            self.assertIn("--resume --limit 200 --max-age-hours 1.5", brief_j)
+            self.assertIn("--resume --limit 200 --max-age-hours 1.5 --cid=d302a119-gate-full", brief_j)
+
+        # --resume 找不到目標時也必須保留掃描範圍
+        with mock.patch.object(rp, "audit_sessions", return_value=([], {"listed": 0, "superseded_skipped": 0})):
+            buf_zero = io.StringIO()
+            with contextlib.redirect_stdout(buf_zero):
+                rc_z = rp.main(["--resume", "--mobile", "--max-age-hours", "0"])
+            self.assertEqual(rc_z, 0)
+            self.assertIn("--scan --mobile --max-age-hours 0", buf_zero.getvalue())
+
+        # 非有限值 --max-age-hours（nan/inf）須回傳 exit code 2
+        for bad_age in ("nan", "inf"):
+            buf_bad = io.StringIO()
+            with contextlib.redirect_stdout(buf_bad):
+                rc_bad = rp.main(["--scan", "--mobile", "--json", "--max-age-hours", bad_age])
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(json.loads(buf_bad.getvalue())["error_code"], "INVALID_ARGS")
+
+        # 負數 max-age-hours 須使用 = 綁定避免與旗標混淆
+        self.assertEqual(rp._format_scope_args(limit=80, max_age_hours=-1.0), " --max-age-hours=-1")
+        # 預設值不附加冗餘參數
+        self.assertEqual(rp._format_scope_args(limit=80, max_age_hours=72.0), "")
+
+    def test_resume_mobile_enforces_15_line_cap_and_prioritizes_failures(self) -> None:
+        items = [
+            self._make_item(f"paus-{i:04d}-aaaa", "PAUSED_INTERRUPTED", title=f"Task {i}", update_epoch=100 + i)
+            for i in range(16)
+        ]
+
+        # 1. --resume --dry-run --mobile 有 16 筆目標時仍須嚴格 <=15 行
+        with mock.patch.object(rp, "audit_sessions", return_value=(items, {"listed": 16, "superseded_skipped": 0})):
+            buf_dry = io.StringIO()
+            with contextlib.redirect_stdout(buf_dry):
+                rc_dry = rp.main(["--resume", "--dry-run", "--mobile", "--limit", "100"])
+            self.assertEqual(rc_dry, 0)
+            dry_lines = buf_dry.getvalue().strip().splitlines()
+            self.assertLessEqual(len(dry_lines), 15)
+            self.assertIn("DRY-RUN 續跑結果", dry_lines[0])
+            self.assertIn("成功 16｜失敗 0", dry_lines[0])
+            self.assertIn("另有", dry_lines[-2])
+            self.assertIn("--scan --mobile --limit 100", dry_lines[-1])
+
+        # 2. 尾端出現失敗與含換行錯誤訊息時，失敗必須優先保留且不撐破 15 行
+        def fake_resume(it: rp.SessionAuditItem, **kwargs: object) -> dict:
+            if it.cid in {"paus-0014-aaaa", "paus-0015-aaaa"}:
+                return {
+                    "ok": False,
+                    "source_cid": it.cid,
+                    "title": it.title,
+                    "project": it.project_name,
+                    "error": "RPC\nboom\rline2",
+                }
+            return {
+                "ok": True,
+                "source_cid": it.cid,
+                "spawned_cid": f"spawn-{it.cid}",
+                "spawned_title": f"Next {it.title}",
+                "project": it.project_name,
+                "via": "native-rpc",
+            }
+
+        with (
+            mock.patch.object(rp, "audit_sessions", return_value=(items, {"listed": 16, "superseded_skipped": 0})),
+            mock.patch.object(rp, "resume_single_session", side_effect=fake_resume),
+        ):
+            buf_fail = io.StringIO()
+            with contextlib.redirect_stdout(buf_fail):
+                rc_fail = rp.main(["--resume", "--mobile", "--max-age-hours", "0"])
+            self.assertEqual(rc_fail, 1)
+            fail_lines = buf_fail.getvalue().strip().splitlines()
+            self.assertLessEqual(len(fail_lines), 15)
+            self.assertIn("成功 14｜失敗 2", fail_lines[0])
+            self.assertIn("[FAIL]", fail_lines[1])
+            self.assertIn("[FAIL]", fail_lines[2])
+            self.assertIn("RPC boom line2", fail_lines[1])
+            self.assertIn("--scan --mobile --max-age-hours 0", fail_lines[-1])
+
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc_json = rp.main(["--resume", "--mobile", "--json", "--max-age-hours", "0"])
+            self.assertEqual(rc_json, 1)
+            payload = json.loads(buf_json.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertIn("mobile_brief", payload)
+            self.assertLessEqual(len(payload["mobile_brief"].splitlines()), 15)
+
+        # 3. --resume --mobile --json 命中 0 筆時亦一致提供 mobile_brief
+        with mock.patch.object(rp, "audit_sessions", return_value=([], {"listed": 0, "superseded_skipped": 0})):
+            buf_empty_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_empty_json):
+                rc_ej = rp.main(["--resume", "--mobile", "--json"])
+            self.assertEqual(rc_ej, 0)
+            payload_ej = json.loads(buf_empty_json.getvalue())
+            self.assertEqual(payload_ej["resumed"], [])
+            self.assertIn("mobile_brief", payload_ej)
+            self.assertLessEqual(len(payload_ej["mobile_brief"].splitlines()), 15)
+
+    def test_ambiguous_cid_full_id_and_fail_closed(self) -> None:
+        gate = self._make_item("d302a119-gate-full", "BLOCKED_GATE", update_epoch=200)
+        done = self._make_item("d302a119-done-full", "DONE", update_epoch=190)
+        brief = rp.format_mobile_brief([gate, done], {"listed": 2, "superseded_skipped": 0}, 5.0)
+        # 展示列維持 8 碼精簡，指令列必須使用完整 CID
+        self.assertIn("`d302a119` [閘門]", brief)
+        self.assertIn("--cid=d302a119-gate-full", brief)
+
+        # 單一前綴命中兩筆非執行中對話必須 fail-closed
+        with self.assertRaises(rp.AmbiguousCidError) as ctx:
+            rp.select_targets([gate, done], ["d302a119"], include_waiting=False)
+        self.assertEqual(len(ctx.exception.matches), 2)
+
+        # 完整 CID 僅命中單一目標
+        picked = rp.select_targets([gate, done], ["d302a119-gate-full"], include_waiting=False)
+        self.assertEqual([it.cid for it in picked], ["d302a119-gate-full"])
+
+        # 若某 CID 正好是另一筆更長 CID 的前綴，精確匹配應優先且不誤報衝突
+        short_it = self._make_item("abc", "BLOCKED_GATE")
+        long_it = self._make_item("abc-2", "DONE")
+        exact_picked = rp.select_targets([short_it, long_it], ["abc"], include_waiting=False)
+        self.assertEqual([it.cid for it in exact_picked], ["abc"])
+
+        # CLI 遇到撞碼須回傳 exit code 2 且輸出 AMBIGUOUS_CID
+        with mock.patch.object(rp, "audit_sessions", return_value=([gate, done], {"listed": 2, "superseded_skipped": 0})):
+            buf_amb = io.StringIO()
+            with contextlib.redirect_stdout(buf_amb):
+                rc_amb = rp.main(["--resume", "--cid", "d302a119", "--dry-run", "--json"])
+            self.assertEqual(rc_amb, 2)
+            payload = json.loads(buf_amb.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error_code"], "AMBIGUOUS_CID")
+            self.assertEqual(set(payload["matches"]), {"d302a119-gate-full", "d302a119-done-full"})
+
+    def test_cid_shell_quoting_injection_and_newline_defense(self) -> None:
+        # 1. $(id)、x";id;# 與 --dry-run 必須被 --cid=shlex.quote 安全包覆且不會被 shell 展開或誤判旗標
+        for evil_cid in ("$(id)", 'x";id;#', "--dry-run"):
+            item = self._make_item(evil_cid, "BLOCKED_GATE")
+            brief = rp.format_mobile_brief(
+                [item],
+                {"listed": 1, "superseded_skipped": 0},
+                5.0,
+                script_cmd="python3 /tmp/radar.py",
+            )
+            self.assertLessEqual(len(brief.splitlines()), 15)
+            cmd_line = brief.splitlines()[-1]
+            self.assertIn("--cid=", cmd_line)
+            code_match = cmd_line.split("`", 1)[1].rsplit("`", 1)[0]
+            cid_arg_tok = next(tok for tok in code_match.split() if tok.startswith("--cid="))
+            rendered = subprocess.run(
+                ["/bin/sh", "-c", f"printf '%s' {cid_arg_tok}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertEqual(rendered, f"--cid={evil_cid}")
+            if evil_cid == "--dry-run":
+                # 驗證 argparse 將 --cid=--dry-run 當成 --cid 值而非啟用 dry-run 旗標
+                with (
+                    mock.patch.object(rp, "audit_sessions", return_value=([item], {"listed": 1, "superseded_skipped": 0})),
+                    mock.patch.object(rp, "resume_single_session", return_value={"ok": True, "source_cid": evil_cid, "spawned_cid": "new-1", "spawned_title": "ok", "project": "demo-proj", "via": "native-rpc"}) as m_resume,
+                ):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = rp.main(["--resume", rendered, "--json"])
+                    self.assertEqual(rc, 0)
+                    self.assertFalse(m_resume.call_args.kwargs["dry_run"])
+
+        # 2. 含空白的 $(echo PWNED) 亦因空白驗證而 fail-closed 略過指令
+        space_cmd_item = self._make_item("$(echo PWNED)", "BLOCKED_GATE")
+        space_brief = rp.format_mobile_brief([space_cmd_item], {"listed": 1, "superseded_skipped": 0}, 5.0)
+        self.assertLessEqual(len(space_brief.splitlines()), 15)
+        self.assertIn("CID 含異常字元，已略過自動指令", space_brief.splitlines()[-1])
+
+        # 3. 含反引號的 CID 須使用多反引號圍欄，避免破壞 Markdown inline code
+        bt_item = self._make_item("`id`", "BLOCKED_GATE")
+        bt_brief = rp.format_mobile_brief([bt_item], {"listed": 1, "superseded_skipped": 0}, 5.0)
+        self.assertLessEqual(len(bt_brief.splitlines()), 15)
+        self.assertIn("``", bt_brief.splitlines()[-1])
+
+        # 4. 含換行／Unicode 行分隔符／空白的 CID 須拒絕產生指令並壓平顯示，不突破 15 行上限
+        for nl_cid in ("abc\nrm -rf /", "abc\rid", "abc\u2028id", "abc def"):
+            nl_item = self._make_item(nl_cid, "BLOCKED_GATE")
+            nl_brief = rp.format_mobile_brief([nl_item], {"listed": 1, "superseded_skipped": 0}, 5.0)
+            self.assertLessEqual(len(nl_brief.splitlines()), 15)
+            self.assertIn("CID 含異常字元，已略過自動指令", nl_brief)
+            self.assertNotIn("rm -rf", nl_brief.splitlines()[-1])
+
+    def test_sanitize_mobile_text_escapes_trailing_backslash_after_truncation(self) -> None:
+        # 結尾反斜線須跳脫為 \\，避免跳脫 Markdown 連結的右中括號 ]
+        self.assertEqual(rp._sanitize_mobile_text("Path\\", 24), "Path\\\\")
+        item = self._make_item("abcd0000-1111", "DONE", title="Path\\")
+        brief = rp.format_mobile_brief([item], {"listed": 1, "superseded_skipped": 0}, 5.0)
+        self.assertIn("[Path\\\\](conversation://abcd0000-1111)", brief)
+
+        # 先截斷再跳脫，確保截斷不會劈開跳脫對留下單一尾端反斜線
+        self.assertEqual(rp._sanitize_mobile_text("a" * 22 + "\\" + "bb", 24), "a" * 22 + "\\\\…")
+        self.assertEqual(rp._sanitize_mobile_text("a" * 22 + "\\\\" + "b", 24), "a" * 22 + "\\\\…")
+        self.assertEqual(rp._sanitize_mobile_text("a" * 23 + "\\" + "b", 24), "a" * 23 + "…")
 
 
 if __name__ == "__main__":
