@@ -6,7 +6,7 @@
 
 **Sub-second deterministic discovery, safety-gated parallel resume, and `O(1)` auto-archiving for multi-window Antigravity sessions.**
 
-[繁體中文](README.zh-TW.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md)
+[繁體中文](README.zh-TW.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md) · [Contributing](CONTRIBUTING.md)
 
 When running parallel coding agents across multiple repositories and handoff chains in Google Antigravity, asking an LLM agent to *"find and resume all paused conversations"* natively degrades into an `O(N²)` multi-turn hunt across `ListConversations`, raw `.jsonl` transcripts, and handoff anchor directories.
 

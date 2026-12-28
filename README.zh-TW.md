@@ -6,7 +6,7 @@
 
 **以亞秒級確定性狀態機掃描、安全閘門平行續跑與 `O(1)` 背景自動封存，徹底消除 Antigravity 多視窗對話清查的 Token 暴衝與側邊欄堆積。**
 
-[English](README.md) · [技術架構文件](TECHNICAL.md) · [Skill 規格](skills/resume-paused/SKILL.md)
+[English](README.md) · [技術架構文件](TECHNICAL.md) · [Skill 規格](skills/resume-paused/SKILL.md) · [貢獻指南](CONTRIBUTING.md)
 
 ## ELI5（白話說清楚解決什麼痛點）
 
