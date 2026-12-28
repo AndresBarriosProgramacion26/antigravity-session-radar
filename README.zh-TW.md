@@ -25,7 +25,15 @@
 | 累計探索輸入 Tokens | ~512 萬 input tokens | **0 探索 tokens**（輸出 < 2 KB 摘要） | **接近 100% 消除** |
 | 已交棒舊父對話清理 | 人工逐筆封存 | **`< 1 ms` `Stop` / `SessionStart` 自動背景封存** | 側邊欄零堆積 |
 
+<p align="center">
+  <img src="assets/hero-radar-flow.svg" alt="Antigravity Session Radar 架構與多輪 LLM 翻查對照圖" width="100%" />
+</p>
+
 ## 30 秒離線體驗（免安裝外部套件、免啟動 Antigravity）
+
+<p align="center">
+  <img src="assets/radar-demo.gif" alt="Antigravity Session Radar 65 筆合成對話離線終端機示範" width="100%" />
+</p>
 
 僅需 Python 3.9+ 標準函式庫，無任何第三方依賴：
 
