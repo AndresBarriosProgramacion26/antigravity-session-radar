@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-檔案用途：跨 Compaction Guard、Session Radar 與 ReviewLatch 三件套的純離線合成端對端基準測試腳本（零外部依賴、零真實憑證）。
+檔案用途：對應三件套（agent-verification-skills、antigravity-session-radar／agy-session-radar、reviewlatch）的純離線合成基準測試腳本；另選配驗證第三方 Compaction Guard 交棒格式相容性（零外部依賴、零真實憑證）。
 所在層：基準驗證腳本；主要關聯：scripts/resume_paused.py、scripts/auto_archive_hook.py、docs/3-piece-harness-benchmark.md。
 """
 
@@ -117,7 +117,7 @@ def _build_synthetic_workload(
     expected_reactivated: List[str] = []
     expected_states: Dict[str, str] = {}
 
-    # 1. 多代交棒鏈（Compaction Guard relays + native resumed-from tags）
+    # 1. 多代交棒鏈（選配第三方 Compaction Guard relays + native resumed-from tags）
     for c_idx in range(cfg.chains):
         proj_id = f"proj-{(c_idx % len(projects)) + 1}"
         ws = ws_paths[c_idx % len(projects)]
@@ -253,7 +253,7 @@ def _build_synthetic_workload(
         )
         expected_states[cid] = state_label
 
-    # PAUSED_PENDING_RELAY 透過未完成的 .ops 記錄建立
+    # PAUSED_PENDING_RELAY 透過未完成的 .operations 記錄建立
     pending_cid = "leaf-pending-6666ffff"
     _write_transcript(brain, pending_cid, [])
     conversations.append(
@@ -274,7 +274,7 @@ def _build_synthetic_workload(
 
 
 def _evaluate_reviewlatch_synthetic_scenarios() -> Dict[str, Any]:
-    """離線驗證 ReviewLatch 收據與手交策略契約（Round 1/2/3 + Stale Head）。"""
+    """離線驗證簡化版 ReviewLatch 狀態轉移情境（Round 1/2/3 + Stale Head，非真實 AgyReviewReceiptV1 解析器）。"""
     head_a = "a" * 40
     head_b = "b" * 40
     scenarios = [
@@ -336,7 +336,9 @@ def _run_live_sibling_checks(
 
     sibling_results["enabled"] = True
     if compaction_guard_dir:
-        anchor_py = os.path.join(compaction_guard_dir, "scripts", "anchor.py")
+        # 先展開並轉成絕對路徑，與 reviewlatch_dir 處理一致並支援波浪號路徑。
+        cg_dir = os.path.abspath(os.path.expanduser(compaction_guard_dir))
+        anchor_py = os.path.join(cg_dir, "scripts", "anchor.py")
         ws = os.path.join(tmp, "sibling-ws")
         store = os.path.join(tmp, "sibling-anchors")
         os.makedirs(ws, exist_ok=True)
@@ -358,19 +360,21 @@ def _run_live_sibling_checks(
         cg_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         saved = json.loads(proc.stdout)
         sibling_results["compaction_guard"] = {
-            "ok": bool(saved.get("ok")),
+            "ok": saved.get("ok") is True,
             "revision": saved.get("revision"),
             "latency_ms": cg_ms,
         }
 
     if reviewlatch_dir:
-        cli_ts = os.path.join(reviewlatch_dir, "src", "cli.ts")
-        cfg_file = os.path.join(reviewlatch_dir, "examples", "reviewlatch.json")
-        snap_file = os.path.join(reviewlatch_dir, "examples", "ready.json")
+        # 先轉為絕對路徑再組裝參數，避免 subprocess 切換 cwd 後相對路徑被重複前綴。
+        rl_dir = os.path.abspath(os.path.expanduser(reviewlatch_dir))
+        cli_ts = os.path.join(rl_dir, "src", "cli.ts")
+        cfg_file = os.path.join(rl_dir, "examples", "reviewlatch.json")
+        snap_file = os.path.join(rl_dir, "examples", "ready.json")
         t0 = time.perf_counter()
         hp = subprocess.run(
             ["bun", "--no-env-file", cli_ts, "handoff-plan", "--snapshot", snap_file, "--config", cfg_file, "--auto-continue", "--json"],
-            cwd=reviewlatch_dir,
+            cwd=rl_dir,
             capture_output=True,
             text=True,
             timeout=15,
@@ -378,8 +382,13 @@ def _run_live_sibling_checks(
         )
         rl_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         hp_doc = json.loads(hp.stdout)
+        # 錯誤 payload 也會帶 schemaVersion: 1，因此需同時排除 error 並確認 relayMode。
         sibling_results["reviewlatch"] = {
-            "ok": hp_doc.get("schemaVersion") == 1,
+            "ok": (
+                hp_doc.get("schemaVersion") == 1
+                and "error" not in hp_doc
+                and hp_doc.get("relayMode") in ("idle", "continue")
+            ),
             "relayMode": hp_doc.get("relayMode"),
             "idleReason": hp_doc.get("idleReason"),
             "latency_ms": rl_ms,
@@ -394,18 +403,17 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
             _build_synthetic_workload(tmp, cfg)
         )
 
-        # Layer 1: 驗證五段式 Anchor 格式契約
+        # Optional handoff adapter: 驗證五段式 Anchor 格式契約（非三件套 Layer 1 agent-verification-skills）
         sample_anchor = "\n\n".join(f"## {i}. Section {i}\nSynthetic content {i}" for i in range(1, 6))
         anchor_valid = _validate_five_sections(sample_anchor)
 
         # Layer 2: 執行真實 Session Radar 分類、Lineage 消歧與 Hook Fast-Path
         scan_latencies_ms: List[float] = []
         audit_items: List[Any] = []
-        audit_stats: Dict[str, int] = {}
         now_epoch = 1798460000.0
         for _ in range(max(1, cfg.iterations)):
             t0 = time.perf_counter()
-            audit_items, audit_stats = rp.audit_sessions(
+            audit_items, _ = rp.audit_sessions(
                 conversations=conversations,
                 limit=max(80, len(conversations) + 10),
                 brain_root=brain,
@@ -442,6 +450,11 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
         total_conversations = len(conversations)
         p50_ms = _percentile(scan_latencies_ms, 0.50)
         p95_ms = _percentile(scan_latencies_ms, 0.95)
+        # 任一已啟用的跨倉 CLI 檢查若驗證失敗（或缺少結果項），整體結果必須 fail closed。
+        sibling_entries = [value for value in sibling.values() if isinstance(value, dict)]
+        siblings_ok = (not sibling.get("enabled")) or (
+            bool(sibling_entries) and all(entry.get("ok") is True for entry in sibling_entries)
+        )
         all_ok = (
             anchor_valid
             and not state_mismatches
@@ -451,6 +464,7 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
             and stop_out == {"decision": "stop"}
             and start_out == {}
             and rl_summary["passed"] == rl_summary["total"]
+            and siblings_ok
         )
 
         return {
@@ -463,7 +477,11 @@ def run_benchmark(cfg: HarnessWorkloadConfig) -> Dict[str, Any]:
                 "active_leaves": len(classified),
                 "iterations": cfg.iterations,
             },
-            "layer1_compaction_guard": {
+            "layer1_agent_verification_skills": {
+                "executed_here": False,
+                "note": "Verified in sunpochin/agent-verification-skills via scripts/check.py",
+            },
+            "optional_compaction_guard_adapter": {
                 "five_section_contract_valid": anchor_valid,
                 "relays_written": cfg.chains * (cfg.generations_per_chain - 1),
             },
@@ -495,24 +513,35 @@ def format_markdown(report: Dict[str, Any]) -> str:
         "",
         f"- **Status**: {'PASS' if report['ok'] else 'FAIL'} (synthetic workload, zero live host or GitHub calls)",
         f"- **Workload**: {w['total_conversations']} conversations ({w['handoff_chains']} chains x {w['generations_per_chain']} gens, {w['active_leaves']} active leaves, {w['iterations']} scan iterations)",
+        f"- **Layer 1 Agent Verification Skills**: not executed here (verified in `sunpochin/agent-verification-skills` via `scripts/check.py`)",
         f"- **Layer 2 Discovery Latency**: p50 = `{l2['scan_latency_p50_ms']} ms`, p95 = `{l2['scan_latency_p95_ms']} ms`",
         f"- **Lineage & Gate Safety**: collapsed `{l2['superseded_ancestors_collapsed']}` superseded parents, preserved `{l2['reactivated_parents_preserved']}` reactivated parent(s), protected gates excluded = `{l2['protected_gates_excluded']}`",
         f"- **Hook Fast-Path**: Stop `{l2['stop_hook_fast_path_ms']} ms` (`{json.dumps(l2['stop_hook_protojson'])}`), SessionStart `{l2['session_start_hook_fast_path_ms']} ms` (`{json.dumps(l2['session_start_hook_protojson'])}`)",
-        f"- **Layer 3 ReviewLatch Contract**: {l3['passed']}/{l3['total']} governance scenarios passed (clean, round-2 continue, round-3 stop_loss, stale-head block)",
+        f"- **Layer 3 ReviewLatch Contract**: {l3['passed']}/{l3['total']} simplified governance scenarios passed (clean, round-2 continue, round-3 stop_loss, stale-head block)",
     ]
     sib = report.get("sibling_integration") or {}
     if sib.get("enabled"):
-        lines.append(f"- **Live Sibling Cross-Check**: `{json.dumps(sib, ensure_ascii=False)}`")
+        lines.append(f"- **Optional Live Sibling Cross-Check**: `{json.dumps(sib, ensure_ascii=False)}`")
     return "\n".join(lines)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Synthetic 3-piece harness benchmark (Compaction Guard + Session Radar + ReviewLatch).")
+    parser = argparse.ArgumentParser(
+        description="Synthetic 3-piece harness benchmark (agent-verification-skills + antigravity-session-radar/agy-session-radar + reviewlatch; optional Compaction Guard handoff adapter)."
+    )
     parser.add_argument("--chains", type=int, default=12)
     parser.add_argument("--generations", type=int, default=4)
     parser.add_argument("--iterations", type=int, default=3)
-    parser.add_argument("--compaction-guard-dir", default=None)
-    parser.add_argument("--reviewlatch-dir", default=None)
+    parser.add_argument(
+        "--compaction-guard-dir",
+        default=None,
+        help="Optional third-party Compaction Guard checkout for handoff-artifact CLI cross-check.",
+    )
+    parser.add_argument(
+        "--reviewlatch-dir",
+        default=None,
+        help="Optional ReviewLatch checkout for handoff-plan CLI cross-check.",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 

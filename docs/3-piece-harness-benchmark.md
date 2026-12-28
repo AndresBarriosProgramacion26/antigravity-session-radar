@@ -1,11 +1,13 @@
 <!-- 檔案用途：記錄三件套合成基準的實驗設計、驗證方法與實測結果；所在層：docs/；主要關聯：scripts/benchmark_3piece_harness.py、tests/test_3piece_harness_benchmark.py、TECHNICAL.md。 -->
 # Synthetic 3-Piece Harness Benchmark
 
-This document records the offline synthetic end-to-end benchmark across the three layers of the agent harness:
+This document records the offline synthetic benchmark positioned around the three layers of the self-built agent harness (`sunpochin/agent-verification-skills`, `sunpochin/antigravity-session-radar`, and `sunpochin/reviewlatch`), alongside optional compatibility checks for the third-party Compaction Guard handoff adapter:
 
-1. **Layer 1 — Compaction Guard (`antigravity-compaction-guard`)**: 5-section anchor format contract, `.relays` / `.bindings` / `.operations` handoff artifacts, and token-watermark relay edges.
-2. **Layer 2 — Antigravity Session Radar (`antigravity-session-radar`)**: `audit_sessions()` lineage collapse, reactivation preservation, deterministic 6-state leaf classification, `select_targets()` gate exclusion, and `auto_archive_hook.py` protojson fast paths.
-3. **Layer 3 — ReviewLatch (`reviewlatch`)**: `agy-review-state:v1` receipt parsing, round-2 continuation, round-3 `stop_loss` fail-closed `idle`, and stale-head blocking.
+1. **Layer 1 — Agent Verification Skills (`sunpochin/agent-verification-skills`)**: Portable verification playbooks (`awm-*`) for onboarding, debugging, review evidence, frontend checks, and skill safety (not exercised by this script; verified in its own repo via `python3 scripts/check.py`).
+2. **Layer 2 — Antigravity Session Radar (`sunpochin/antigravity-session-radar`, local plugin `agy-session-radar`)**: `audit_sessions()` lineage collapse, reactivation preservation, deterministic 6-state leaf classification, `select_targets()` gate exclusion, and `auto_archive_hook.py` protojson fast paths.
+3. **Layer 3 — ReviewLatch (`sunpochin/reviewlatch`)**: Simplified synthetic transition scenarios modeled on `agy-review-state:v1` (round-1 clean `idle`, round-2 continuation, round-3 `stop_loss` fail-closed `idle`, and stale-head blocking; does not exercise ReviewLatch's real `AgyReviewReceiptV1` parser unless `--reviewlatch-dir` is supplied to run `handoff-plan`).
+
+**Optional third-party handoff adapter — Compaction Guard (`Riho-He/antigravity-compaction-guard`)**: Optional `.relays` / `.bindings` / `.operations` relay metadata and 5-section anchor format compatibility tested alongside Layer 2 (Session Radar also degrades gracefully to native `resumed-from:` tags without it).
 
 > **Disclaimer**: All conversations, transcripts, anchors, and PR receipts in this benchmark are **100% synthetic** fixtures created inside a temporary directory with zero live Antigravity host calls, zero live GitHub API calls, and zero personal paths.
 
@@ -18,7 +20,7 @@ python3 -B scripts/benchmark_3piece_harness.py --json
 python3 -B -m unittest discover -s tests -p "test_*.py"
 ```
 
-Cross-repository CLI verification (when local sibling checkouts are available):
+Cross-repository CLI verification (when local sibling checkouts are available; `--compaction-guard-dir` is an optional third-party handoff adapter):
 
 ```sh
 python3 -B scripts/benchmark_3piece_harness.py \
@@ -39,4 +41,4 @@ Measured on a synthetic 54-conversation workload (`12` handoff chains × `4` gen
 | Safety-gated leaves excluded from `select_targets()` | `100%` (`protected_gates_excluded = true`) | `BLOCKED_GATE` and `WAITING_USER` never auto-resumed |
 | Hook fast-path subprocess latency | `Stop = 32.97 ms` (`{"decision": "stop"}`), `SessionStart = 29.58 ms` (`{}`) | Includes fresh Python subprocess startup |
 | Layer 3 ReviewLatch synthetic scenarios | `4 / 4` passed | `round1_clean` (`idle`), `round2_blocking_fix` (`continue`), `round3_stop_loss` (`idle`), `stale_post_review_push` (`stale_blocked`) |
-| Live sibling CLI cross-check (`anchor.py write` + `reviewlatch handoff-plan`) | `ok = true` (`70.5 ms` / `61.65 ms`) | Executed against local sibling checkouts on synthetic temp fixtures |
+| Optional live sibling CLI cross-check (`reviewlatch handoff-plan` + optional third-party Compaction Guard `anchor.py write`) | `ok = true` (`reviewlatch` `61.65 ms` / `anchor.py` `70.5 ms`) | Executed against local sibling checkouts on synthetic temp fixtures |
