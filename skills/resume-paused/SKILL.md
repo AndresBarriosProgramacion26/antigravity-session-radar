@@ -79,7 +79,7 @@ The scanner automatically:
   Single Source of Truth for PR delivery gates, cross-vendor re-review, and
   quota-fallback rules.
 - **Preview payloads without creating conversations**: add `--dry-run`.
-- **Worktree collision & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (select one with `--cid <prefix>` or override with `--allow-worktree-collision`) and guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`).
+- **Worktree collision & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`).
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash
   python3 "$RADAR_PY" --archive-superseded

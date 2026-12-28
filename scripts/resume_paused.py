@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -57,9 +58,9 @@ CROSS_VENDOR_REVIEW_POLICY_BODY = (
     "最終回報必須註明實際複審的模型與（若有）配額降級原因。"
 )
 
-# 僅在無否定詞且非疑問／條件推遲語氣的明確繼續修復動作時自動附加政策；純提及狀態須顯式加 --cross-vendor-review
+# 僅在無否定詞且非疑問／條件推遲語氣的明確繼續修復動作時自動附加政策；保留「修正」以免誤傷「繼續修正錯誤」
 _CONTINUE_FIX_PATTERNS = re.compile(
-    r"(?:繼續修(?!(?:改|正|訂|建|飾|剪))|再修(?!(?:改|正|訂|建|飾|剪))|接著修|\bcontinue\s+fix(?:ing)?\b|\bkeep\s+fixing\b)",
+    r"(?:繼續修(?!(?:改|訂|建|飾|剪))|再修(?!(?:改|訂|建|飾|剪))|接著修|\bcontinue\s+fix(?:ing)?\b|\bkeep\s+fixing\b)",
     re.IGNORECASE,
 )
 _CONTINUE_FIX_NEGATION_RE = re.compile(
@@ -236,51 +237,75 @@ def _strip_indented_code_blocks(text: str) -> str:
 
 
 def _strip_inline_code_spans(text: str) -> str:
-    """依 CommonMark 規則移除未跳脫的反引號行內碼（碼內反斜線為字面值，且不可跨越空白行 \\n\\n）。"""
+    """依 CommonMark 規則以 O(n) 移除未跳脫的反引號行內碼（碼內反斜線為字面值，且不可跨越空白行 \\n\\n）。"""
+    if "`" not in text:
+        return text
     out: List[str] = []
-    i = 0
     n = len(text)
-    while i < n:
-        ch = text[i]
-        # 行內碼外側之反斜線跳脫（含 \\` 與 \`）
-        if ch == "\\" and i + 1 < n:
-            out.append(text[i : i + 2])
-            i += 2
-            continue
-        if ch == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            tick_len = j - i
-            # CommonMark 行內碼不可跨越多段落（空白行），亦不處理碼內反斜線跳脫
-            k = j
-            found_close = -1
-            while k < n:
-                if text[k] == "\n":
-                    p = k + 1
-                    while p < n and text[p] in (" ", "\t"):
-                        p += 1
-                    if p < n and text[p] == "\n":
-                        break
-                if text[k] == "`":
-                    m = k
-                    while m < n and text[m] == "`":
-                        m += 1
-                    if (m - k) == tick_len:
-                        found_close = m
-                        break
-                    k = m
+    para_start = 0
+    while para_start < n:
+        k = para_start
+        para_end = n
+        while k < n:
+            if text[k] == "\n":
+                p = k + 1
+                while p < n and text[p] in (" ", "\t"):
+                    p += 1
+                if p < n and text[p] == "\n":
+                    para_end = k
+                    break
+            k += 1
+
+        seg = text[para_start:para_end]
+        if "`" not in seg:
+            out.append(seg)
+        else:
+            # 預先索引段落內所有連續反引號 run，讓未閉合 opener 查表即結束，避免長回覆 O(n * distinct_lengths)
+            runs_by_len: Dict[int, Any] = {}
+            s_len = len(seg)
+            idx = 0
+            while idx < s_len:
+                if seg[idx] == "`":
+                    end_idx = idx
+                    while end_idx < s_len and seg[end_idx] == "`":
+                        end_idx += 1
+                    runs_by_len.setdefault(end_idx - idx, deque()).append((idx, end_idx))
+                    idx = end_idx
                 else:
-                    k += 1
-            if found_close != -1:
-                out.append(" ")
-                i = found_close
-                continue
-            out.append(text[i:j])
-            i = j
-            continue
-        out.append(ch)
-        i += 1
+                    idx += 1
+
+            i = 0
+            while i < s_len:
+                ch = seg[i]
+                # 行內碼外側之反斜線跳脫（含 \\` 與 \`）
+                if ch == "\\" and i + 1 < s_len:
+                    out.append(seg[i : i + 2])
+                    i += 2
+                    continue
+                if ch == "`":
+                    j = i
+                    while j < s_len and seg[j] == "`":
+                        j += 1
+                    tick_len = j - i
+                    q = runs_by_len.get(tick_len)
+                    while q and q[0][0] < j:
+                        q.popleft()
+                    if q:
+                        _, close_end = q.popleft()
+                        out.append(" ")
+                        i = close_end
+                        continue
+                    out.append(seg[i:j])
+                    i = j
+                    continue
+                out.append(ch)
+                i += 1
+
+        if para_end < n:
+            out.append(text[para_end : para_end + 1])
+            para_start = para_end + 1
+        else:
+            break
     return "".join(out)
 
 
@@ -1066,23 +1091,43 @@ def _best_supersession_target(
     return best_eff, best_dst
 
 
+_ANCHOR_TRUNCATED_SENTINEL = (
+    "Awaiting owner approval: handoff anchor exceeded read limit (fail-closed)."
+)
+_SEC5_COUNT_WORDS = r"(?:files|touched|changed|items|tests)"
+_SEC5_HEADING_RE = re.compile(
+    rf"(?m)^ {{0,3}}(#{{1,4}})\s*5\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
+    re.IGNORECASE,
+)
+
+
 def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:
-    """讀取 Compaction Guard 交接筆記第五節（先剝除已閉合圍欄並避開 `#### 5 files` 等檔數小標），辨識 idle 閘門或選擇題。"""
+    """讀取 Compaction Guard 交接筆記第五節（優先不可變 snapshot_path、超長時 fail-closed，並避開檔數／巢狀子標覆寫閘門）。"""
     if not relay:
         return ""
-    for key in ("anchor_path", "snapshot_path"):
+    for key in ("snapshot_path", "anchor_path"):
         p = str(relay.get(key) or "")
         if p and os.path.isfile(p):
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
-                    raw = f.read(MAX_RPC_BYTES)
+                    raw = f.read(MAX_RPC_BYTES + 1)
+                # 若交接筆記超過讀取上限，必須 fail-closed，避免靜默截斷位於 256 KB 之後的第五節核准閘門
+                if len(raw) > MAX_RPC_BYTES:
+                    return _ANCHOR_TRUNCATED_SENTINEL
                 txt = _strip_fenced_code(raw)
                 if not txt.strip():
                     continue
-                headings = list(re.finditer(r"(?m)^ {0,3}#{1,4}\s*(?:5\.(?:\s|$)|5\s+(?!files\b|changed\b|items\b|tests\b))", txt, re.IGNORECASE))
+                headings = list(_SEC5_HEADING_RE.finditer(txt))
                 if headings:
-                    sec = txt[headings[-1].start():]
-                    next_sec = re.search(r"(?m)^ {0,3}#{1,4}\s*(?:6\.(?:\s|$)|6\s+(?!files\b|touched\b|changed\b))", sec[1:], re.IGNORECASE)
+                    # 取最淺層級（如 ## 5.）的首個匹配，防止巢狀 ### 5. 或 #### 5. files changed 取代前面之安全閘門
+                    min_level = min(len(m.group(1)) for m in headings)
+                    chosen = next(m for m in headings if len(m.group(1)) == min_level)
+                    sec = txt[chosen.start():]
+                    next_sec = re.search(
+                        rf"(?m)^ {{0,3}}#{{1,{min_level}}}\s*6\.?(?:\s+(?!{_SEC5_COUNT_WORDS}\b)|$)",
+                        sec[1:],
+                        re.IGNORECASE,
+                    )
                     return sec[: next_sec.start() + 1] if next_sec else sec
                 return txt
             except OSError:
@@ -1337,7 +1382,7 @@ def classify_leaf_session(
                 and re.search(r"(?:文件|說明|更新|新增|修正|測試|\b(?:regex|pattern|docs?|readme|tests?|examples?|comments?)\b)", ln_norm, re.IGNORECASE)
                 and not re.search(
                     r"(?:需要|必須|需|狀態|等待|待|阻擋|暫停|確認|上限|達|觸發|尚未|還沒|未通過|請勿|禁止|勿|停|失敗|缺少|風險|仍|"
-                    r"\b(?:status|blocked|pending|awaiting|upon|requires?|needed|needs|hit|reached|exceeded|triggered|limit|before|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
+                    r"\b(?:status|blocked|pending|waiting|awaiting|upon|requires?|needed|needs|hit|reached|exceeded|triggered|limit|before|missing|failing|failed|not|don't|do\s+not|stop|stopped|halted|risk|warning|unapproved|unmerged|after|grant(?:ed)?|still)\b)",
                     ln_norm,
                     re.IGNORECASE,
                 )
@@ -1597,20 +1642,25 @@ def audit_sessions(
             stats["subagent_skipped"] += 1
             if is_active_running and extra_running_out is not None:
                 pid = str(meta.get("projectId") or "")
+                own_relay = anchor_store.incoming_by_spawned.get(cid)
+                relay_ws = str((own_relay or {}).get("workspace_path") or "").strip()
                 cur_parent = str(meta.get("parentConversationId") or "").strip()
                 seen_parents: Set[str] = set()
-                for _ in range(8):
-                    if pid or not cur_parent or cur_parent in seen_parents:
-                        break
+                # 向上追溯時同步繼承最近祖先的 relay workspace_path，避免 idle 父對話之執行中子代理誤用預設 projectId 目錄
+                while cur_parent and cur_parent not in seen_parents and not (pid and relay_ws):
                     seen_parents.add(cur_parent)
+                    if not relay_ws:
+                        p_relay = anchor_store.incoming_by_spawned.get(cur_parent)
+                        if p_relay and str(p_relay.get("workspace_path") or "").strip():
+                            relay_ws = str(p_relay["workspace_path"]).strip()
                     parent_conv = convs_by_id.get(cur_parent) or {}
                     p_meta = parent_conv.get("metadata") or {}
-                    pid = str(p_meta.get("projectId") or "")
+                    if not pid:
+                        pid = str(p_meta.get("projectId") or "")
                     cur_parent = str(p_meta.get("parentConversationId") or "").strip()
                 proj_name, ws_path = projects_map.get(pid, (pid[:8] if pid else "global", ""))
-                inc_relay = anchor_store.incoming_by_spawned.get(cid)
-                if inc_relay and inc_relay.get("workspace_path"):
-                    ws_path = str(inc_relay["workspace_path"])
+                if relay_ws:
+                    ws_path = relay_ws
                 extra_running_out.append(
                     SessionAuditItem(
                         cid=cid,
@@ -2074,8 +2124,84 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "skipped_reason": lock.reason,
                         "reason": detail,
                     }
+                dispatch_item = it
+                if not args.dry_run:
+                    # 取得雙層鎖後重新讀取即時狀態，防止 enrich 耗時或冷卻過期後拿過期快照重複派發／踩踏新 RUNNING 對話
+                    live_running_subagents: List[SessionAuditItem] = []
+                    try:
+                        live_items, _ = audit_sessions(
+                            limit=args.limit,
+                            max_age_hours=args.max_age_hours,
+                            extra_running_out=live_running_subagents,
+                        )
+                    except LoopbackRpcError as exc:
+                        return {
+                            "ok": False,
+                            "source_cid": it.cid,
+                            "title": it.title,
+                            "project": it.project_name,
+                            "error": f"REVALIDATION_FAILED [{exc.code}]: {exc.detail}",
+                        }
+
+                    live_item = next((x for x in live_items if x.cid == it.cid), None)
+                    if live_item is None:
+                        return {
+                            "_skipped": True,
+                            "cid": it.cid,
+                            "title": it.title,
+                            "project": it.project_name,
+                            "workspace_path": it.workspace_path,
+                            "category": it.category,
+                            "skipped_reason": "SUPERSEDED_OR_MISSING",
+                            "reason": "取得派發鎖後重新確認，來源對話已被接力取代、封存或已不在清單中，已略過防重複",
+                        }
+                    if live_item.category == "RUNNING":
+                        return {
+                            "_skipped": True,
+                            "cid": live_item.cid,
+                            "title": live_item.title,
+                            "project": live_item.project_name,
+                            "workspace_path": live_item.workspace_path,
+                            "category": live_item.category,
+                            "skipped_reason": "ALREADY_RUNNING",
+                            "reason": "取得派發鎖後重新確認，來源對話已轉為 RUNNING，已略過",
+                        }
+                    if rg._collision_key(live_item.workspace_path) != rg._collision_key(it.workspace_path):
+                        return {
+                            "_skipped": True,
+                            "cid": live_item.cid,
+                            "title": live_item.title,
+                            "project": live_item.project_name,
+                            "workspace_path": live_item.workspace_path,
+                            "category": live_item.category,
+                            "skipped_reason": "WORKTREE_CHANGED",
+                            "reason": "取得派發鎖後來源對話之 worktree 已變更，未持有新目錄鎖故已暫緩",
+                        }
+                    if not select_targets([live_item], args.cid, args.include_waiting):
+                        return {
+                            "_skipped": True,
+                            "cid": live_item.cid,
+                            "title": live_item.title,
+                            "project": live_item.project_name,
+                            "workspace_path": live_item.workspace_path,
+                            "category": live_item.category,
+                            "skipped_reason": "STATE_CHANGED",
+                            "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件",
+                        }
+                    reval_allowed, reval_skipped = rg.detect_worktree_collisions(
+                        live_items + live_running_subagents,
+                        [live_item],
+                        explicit_cid_mode=bool(args.cid),
+                        allow_collision=args.allow_worktree_collision,
+                    )
+                    if not reval_allowed:
+                        sk = reval_skipped[0]
+                        sk["_skipped"] = True
+                        return sk
+                    dispatch_item = live_item
+
                 res = resume_single_session(
-                    it,
+                    dispatch_item,
                     prompt=args.prompt,
                     model_override=args.model,
                     dry_run=args.dry_run,
@@ -2084,8 +2210,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 if res.get("ok") and not args.dry_run:
                     spawned_id = str(res.get("spawned_cid") or "")
-                    lock.record_dispatched(spawned_id)
-                    wt_lock.record_dispatched(it.cid, spawned_id)
+                    # 收據寫入失敗不可覆蓋已成功建立的子對話結果，改以 receipt_error 欄位單獨回報
+                    receipt_errors: List[str] = []
+                    for label, write_fn in (
+                        ("source_lock", lambda: lock.record_dispatched(spawned_id)),
+                        ("worktree_lock", lambda: wt_lock.record_dispatched(dispatch_item.cid, spawned_id)),
+                    ):
+                        try:
+                            write_fn()
+                        except Exception as exc:
+                            receipt_errors.append(f"{label}: {exc}")
+                    if receipt_errors:
+                        res["receipt_error"] = "; ".join(receipt_errors)
                 return res
 
     results: List[Dict[str, Any]] = []
@@ -2135,7 +2271,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 scid = r.get("spawned_cid", "")
                 link = f"[{r.get('spawned_title')}](conversation://{scid})" if scid and scid != "(dry-run)" else r.get("spawned_title")
                 cv_note = ", cross-vendor-review" if r.get("cross_vendor_review") else ""
-                print(f"- `{r['source_cid'][:8]}` → {link} (`{r['project']}`, via `{r['via']}`{cv_note})")
+                warn_note = f" ⚠️ receipt_error={r['receipt_error']}" if r.get("receipt_error") else ""
+                print(f"- `{r['source_cid'][:8]}` → {link} (`{r['project']}`, via `{r['via']}`{cv_note}){warn_note}")
             else:
                 print(f"- `{r['source_cid'][:8]}` FAILED: {r.get('error')}")
         if all_skipped:

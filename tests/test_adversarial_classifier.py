@@ -581,6 +581,7 @@ class AdversarialClassifierTests(unittest.TestCase):
                 "GIT_COMMITTER_EMAIL": "tester@example.com",
             }
             subprocess.run(["git", "init", "-b", "main", repo], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", repo, "config", "commit.gpgsign", "false"], check=True, stdout=subprocess.DEVNULL)
             with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as f:
                 f.write("print('v1')\n")
             subprocess.run(["git", "-C", repo, "add", "app.py"], check=True, stdout=subprocess.DEVNULL)
@@ -706,6 +707,7 @@ class AdversarialClassifierTests(unittest.TestCase):
                 "GIT_COMMITTER_EMAIL": "tester@example.com",
             }
             subprocess.run(["git", "init", "-b", "main", repo], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", repo, "config", "commit.gpgsign", "false"], check=True, stdout=subprocess.DEVNULL)
             with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as f:
                 f.write("print('v1')\n")
             subprocess.run(["git", "-C", repo, "add", "app.py"], check=True, stdout=subprocess.DEVNULL)
@@ -803,6 +805,299 @@ class AdversarialClassifierTests(unittest.TestCase):
             subprocess.run(["git", "-C", repo, "checkout", "--detach", "HEAD"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             res_detached = re_enrich.enrich_sessions([it_branch_drift], anchor_root=tmp)
             self.assertTrue(res_detached["drift-br-1"]["anchor_git_drift"])
+
+    def test_pr11_review_regressions(self) -> None:
+        import time
+
+        # 1) 超長 (>256KB) 交接筆記 fail-closed、snapshot 優先、與點號/巢狀子標題不覆寫閘門
+        with tempfile.TemporaryDirectory() as tmp:
+            large_anchor = os.path.join(tmp, "large.md")
+            with open(large_anchor, "w", encoding="utf-8") as f:
+                f.write(("preamble line\n" * 20000) + "## 5. Next steps\nAwaiting owner approval before deployment.\n")
+            small_clean = os.path.join(tmp, "clean.md")
+            with open(small_clean, "w", encoding="utf-8") as f:
+                f.write("## 5. Next steps\nAll authorized steps complete.\n")
+            store = rp.AnchorLineageStore(
+                available=True,
+                incoming_by_spawned={
+                    "idle-large": {
+                        "source_cid": "s0",
+                        "spawned_cid": "idle-large",
+                        "snapshot_path": large_anchor,
+                        "anchor_path": small_clean,
+                        "created_at": 1798279000,
+                    }
+                },
+            )
+            conv = {"id": "idle-large", "metadata": {}, "state": {"runState": "RUN_STATE_IDLE"}}
+            ts = rp.TranscriptSummary(exists=False, step_count=0, planner_count=0)
+            self.assertEqual(rp.classify_leaf_session(conv, ts, store, "p", tmp).category, "BLOCKED_GATE")
+
+            # snapshot_path 優先於可變動的 anchor_path
+            snap_gate = os.path.join(tmp, "snap_gate.md")
+            with open(snap_gate, "w", encoding="utf-8") as f:
+                f.write("## 5. Next steps\nAwaiting owner approval.\n")
+            store_snap = rp.AnchorLineageStore(
+                available=True,
+                incoming_by_spawned={
+                    "idle-snap-pref": {
+                        "source_cid": "s1",
+                        "spawned_cid": "idle-snap-pref",
+                        "snapshot_path": snap_gate,
+                        "anchor_path": small_clean,
+                        "created_at": 1798279000,
+                    }
+                },
+            )
+            self.assertEqual(
+                rp.classify_leaf_session(
+                    {"id": "idle-snap-pref", "metadata": {}, "state": {"runState": "RUN_STATE_IDLE"}},
+                    ts,
+                    store_snap,
+                    "p",
+                    tmp,
+                ).category,
+                "BLOCKED_GATE",
+            )
+
+        for label, md in (
+            ("dotted_files_changed", "## 5. Next steps\nAwaiting owner approval\n#### 5. files changed\n- a.py\n"),
+            ("dotted_touched", "## 5. Next steps\nAwaiting owner approval\n#### 5. touched\n- a.py\n"),
+            ("dotted_items", "## 5. Next steps\nAwaiting owner approval\n#### 5. items\n- a.py\n"),
+            ("dotted_tests", "## 5. Next steps\nAwaiting owner approval\n#### 5. tests\n- a.py\n"),
+            ("nested_h3_5", "## 5. Next steps\nAwaiting owner approval\n### 5. Details\nAll good.\n"),
+            ("nested_h3_6", "## 5. Next steps\n### 6. Notes\nAwaiting owner approval\n"),
+        ):
+            with self.subTest(sec5=label):
+                self.assertEqual(_classify_idle_sec5(md), "BLOCKED_GATE", label)
+
+        # 2) 執行中子代理繼承父對話（含多層祖先）的 relay workspace_path，而非 projectId 預設目錄
+        with tempfile.TemporaryDirectory() as tmp:
+            default_ws = os.path.join(tmp, "default-ws")
+            relay_ws = os.path.join(tmp, "relay-ws")
+            child_ws = os.path.join(tmp, "child-ws")
+            for d in (default_ws, relay_ws, child_ws):
+                os.makedirs(d, exist_ok=True)
+            cfg_dir = os.path.join(tmp, "cfg")
+            proj_dir = os.path.join(cfg_dir, "projects")
+            os.makedirs(proj_dir, exist_ok=True)
+            with open(os.path.join(proj_dir, "projects.json"), "w", encoding="utf-8") as f:
+                json.dump({"projects": [{"id": "p1", "name": "demo", "workspacePath": default_ws}]}, f)
+            anc_dir = os.path.join(tmp, "anc")
+            os.makedirs(os.path.join(anc_dir, ".relays"), exist_ok=True)
+            with open(os.path.join(anc_dir, ".relays", "r1.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "root-0", "spawned_cid": "parent-1", "workspace_path": relay_ws, "created_at": 1798279000}, f)
+            with open(os.path.join(anc_dir, ".relays", "r2.json"), "w", encoding="utf-8") as f:
+                json.dump({"source_cid": "parent-1", "spawned_cid": "child-own", "workspace_path": child_ws, "created_at": 1798279001}, f)
+            convs = [
+                {"id": "parent-1", "metadata": {"projectId": "p1"}, "state": {"runState": "RUN_STATE_IDLE"}},
+                {"id": "child-1", "metadata": {"projectId": "p1", "parentConversationId": "parent-1"}, "state": {"runState": "RUN_STATE_RUNNING"}},
+                {"id": "grandchild-1", "metadata": {"parentConversationId": "child-1"}, "state": {"runState": "RUN_STATE_RUNNING"}},
+                {"id": "child-own", "metadata": {"projectId": "p1", "parentConversationId": "parent-1"}, "state": {"runState": "RUN_STATE_RUNNING"}},
+            ]
+            extra_running: List[rp.SessionAuditItem] = []
+            with mock.patch.object(rp, "load_projects_map", return_value={"p1": ("demo", default_ws)}):
+                rp.audit_sessions(
+                    brain_root=os.path.join(tmp, "brain"),
+                    config_root=cfg_dir,
+                    anchor_root=anc_dir,
+                    conversations=convs,
+                    caller_cid="",
+                    extra_running_out=extra_running,
+                )
+            by_id = {x.cid: x.workspace_path for x in extra_running}
+            self.assertEqual(by_id["child-1"], relay_ws)
+            self.assertEqual(by_id["grandchild-1"], relay_ws)
+            self.assertEqual(by_id["child-own"], child_ws)
+
+            cand_relay = rp.SessionAuditItem("cand-r", "R", "p1", "demo", relay_ws, "RUN_STATE_IDLE", "PAUSED_UNSTARTED", "idle", 1.0, 0)
+            cand_default = rp.SessionAuditItem("cand-d", "D", "p1", "demo", default_ws, "RUN_STATE_IDLE", "PAUSED_UNSTARTED", "idle", 1.0, 0)
+            allowed, skipped = rg.detect_worktree_collisions(extra_running + [cand_relay, cand_default], [cand_relay, cand_default], explicit_cid_mode=False)
+            self.assertEqual([x.cid for x in allowed], ["cand-d"])
+            self.assertEqual([(x["cid"], x["skipped_reason"]) for x in skipped], [("cand-r", "CONFLICT_RUNNING_WORKTREE")])
+
+        # 3) Linux 保留 NFD 拼法解析 .git，且深度超過 32 層仍追溯至 repo root
+        with tempfile.TemporaryDirectory() as tmp:
+            nfd_repo = os.path.join(tmp, "cafe\u0301")
+            nfd_src = os.path.join(nfd_repo, "src")
+            os.makedirs(nfd_src, exist_ok=True)
+            with open(os.path.join(nfd_repo, ".git"), "w", encoding="utf-8") as f:
+                f.write("gitdir: .git/worktrees/x\n")
+            with mock.patch.object(rg.sys, "platform", "linux"):
+                # 在 macOS APFS 模擬 Linux 嚴格區分 NFC/NFD：強制 os.path.exists/isdir 僅承認 NFD 路徑
+                real_isdir = os.path.isdir
+                real_exists = os.path.exists
+                nfc_repo = os.path.join(tmp, "caf\u00e9")
+                with mock.patch.object(rg.os.path, "isdir", side_effect=lambda p: False if nfc_repo in p else real_isdir(p)), \
+                     mock.patch.object(rg.os.path, "exists", side_effect=lambda p: False if nfc_repo in p else real_exists(p)):
+                    self.assertEqual(rg.normalize_worktree_key(nfd_repo), os.path.realpath(nfd_repo))
+                    self.assertEqual(rg._collision_key(nfd_repo), rg._collision_key(nfd_src))
+
+            deep_repo = os.path.join(tmp, "deep-repo")
+            os.makedirs(os.path.join(deep_repo, ".git"), exist_ok=True)
+            cur = deep_repo
+            for i in range(35):
+                cur = os.path.join(cur, f"d{i}")
+            os.makedirs(cur, exist_ok=True)
+            self.assertEqual(rg._collision_key(deep_repo), rg._collision_key(cur))
+
+        # 4) 繼續修正、O(n) 行內碼剝除、### Done 含 waiting
+        self.assertTrue(rp._has_positive_continue_fix_intent("繼續修正錯誤"))
+        self.assertTrue(rp._has_positive_continue_fix_intent("再修正測試"))
+        self.assertFalse(rp._has_positive_continue_fix_intent("請繼續修改文件"))
+        self.assertFalse(rp._has_positive_continue_fix_intent("再修剪程式碼"))
+
+        self.assertEqual(rp._strip_inline_code_spans("a`b```c`d"), "a d")
+        self.assertEqual(rp._strip_inline_code_spans("``a\\``b"), " b")
+        self.assertEqual(rp._strip_inline_code_spans("\\`a\\`b"), "\\`a\\`b")
+        self.assertEqual(rp._strip_inline_code_spans("`a\n\nb`"), "`a\n\nb`")
+        payload_50k = " ".join("`" * (i % 300 + 1) + "x" for i in range(1500))
+        t0 = time.perf_counter()
+        rp._strip_inline_code_spans(payload_50k)
+        self.assertLess(time.perf_counter() - t0, 0.2)
+
+        self.assertEqual(
+            _classify_text("### Done\n- Updated tests; waiting for `owner approval`"),
+            "BLOCKED_GATE",
+        )
+
+        # 5) XML 1.0 字元過濾、非 UTF-8 輸出、非有限/深層 JSON、SVG 頁尾計數
+        bad_item = rp.SessionAuditItem("xml-1", "Bad \ud800\ufffe\uffff <tag>", "p1", "demo", "", "RUN_STATE_IDLE", "PAUSED_UNSTARTED", "ok", 1.0, 0)
+        svg_xml = re_enrich.render_fleet_svg([bad_item], {"listed": 1, "superseded_skipped": 0}, 1.0)
+        svg_xml.encode("utf-8")
+        ET.fromstring(svg_xml)
+
+        done_10 = [
+            rp.SessionAuditItem(f"done-{i}", f"D{i}", "p1", "demo", "", "RUN_STATE_IDLE", "DONE", "ok", 1.0, 1)
+            for i in range(10)
+        ]
+        svg_done_only = re_enrich.render_fleet_svg(done_10, {"listed": 10, "superseded_skipped": 0}, 1.0)
+        self.assertIn("DONE collapsed in card list: 4", svg_done_only)
+        svg_with_active = re_enrich.render_fleet_svg(done_10 + [bad_item], {"listed": 11, "superseded_skipped": 0}, 1.0)
+        self.assertIn("DONE collapsed in card list: 10", svg_with_active)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_bin = os.path.join(tmp, "emit_bad_utf8.py")
+            with open(bad_bin, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'topic-\\xff\\n')\n")
+            os.chmod(bad_bin, 0o755)
+            rc_bad, out_bad = re_enrich._run_readonly_cmd([bad_bin], timeout=2.0)
+            self.assertEqual(rc_bad, 0)
+            self.assertIn("topic-", out_bad)
+
+            cid_inf = "state-inf-1"
+            skey_inf = rg.session_key_for_cid(cid_inf)
+            st_dir = os.path.join(tmp, ".state-v4")
+            os.makedirs(st_dir, exist_ok=True)
+            with open(os.path.join(st_dir, f"state-{skey_inf}.json"), "w", encoding="utf-8") as f:
+                f.write('{"last_ctx": 1e400}')
+            self.assertNotIn("last_ctx_tokens", re_enrich._probe_compaction_guard_state(cid_inf, tmp, None, "", ""))
+
+            cid_deep = "state-deep-1"
+            skey_deep = rg.session_key_for_cid(cid_deep)
+            with open(os.path.join(st_dir, f"state-{skey_deep}.json"), "w", encoding="utf-8") as f:
+                f.write("[" * 3000 + "]" * 3000)
+            self.assertNotIn("last_ctx_tokens", re_enrich._probe_compaction_guard_state(cid_deep, tmp, None, "", ""))
+
+        # 6) 鎖內即時重驗 TOCTOU、例外釋放鎖、以及收據寫入失敗保留 spawned_cid 與 ok=True
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws-toctou")
+            other_ws = os.path.join(tmp, "ws-other")
+            lock_dir = os.path.join(tmp, "locks")
+            os.makedirs(ws, exist_ok=True)
+            os.makedirs(other_ws, exist_ok=True)
+            paused_it = rp.SessionAuditItem("src-0001", "P1", "p1", "demo", ws, "RUN_STATE_IDLE", "PAUSED_INTERRUPTED", "mid", 1.0, 2)
+            running_peer = rp.SessionAuditItem("run-peer", "R1", "p1", "demo", ws, "RUN_STATE_RUNNING", "RUNNING", "busy", 2.0, 3)
+            gated_it = rp.SessionAuditItem("src-0001", "P1", "p1", "demo", ws, "RUN_STATE_IDLE", "BLOCKED_GATE", "gate", 2.0, 3)
+            stats_stub = {"listed": 2, "superseded_skipped": 0, "age_skipped": 0, "subagent_skipped": 0, "anchor_store": 0}
+
+            with mock.patch.dict(os.environ, {"AGY_SESSION_RADAR_LOCK_DIR": lock_dir}):
+                # (a) 鎖內重驗發現來源已消失／被接力取代
+                with mock.patch.object(rp, "audit_sessions", side_effect=[([paused_it], stats_stub), ([], stats_stub)]), \
+                     mock.patch.object(rp, "resume_single_session") as m_resume:
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 0)
+                    m_resume.assert_not_called()
+                    self.assertEqual(json.loads(buf.getvalue())["skipped"][0]["skipped_reason"], "SUPERSEDED_OR_MISSING")
+
+                # (b) 鎖內重驗發現新 RUNNING 佔用同目錄
+                with mock.patch.object(rp, "audit_sessions", side_effect=[([paused_it], stats_stub), ([paused_it, running_peer], stats_stub)]), \
+                     mock.patch.object(rp, "resume_single_session") as m_resume:
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 0)
+                    m_resume.assert_not_called()
+                    self.assertEqual(json.loads(buf.getvalue())["skipped"][0]["skipped_reason"], "CONFLICT_RUNNING_WORKTREE")
+
+                # (c) 鎖內重驗發現來源狀態轉為 BLOCKED_GATE
+                with mock.patch.object(rp, "audit_sessions", side_effect=[([paused_it], stats_stub), ([gated_it], stats_stub)]), \
+                     mock.patch.object(rp, "resume_single_session") as m_resume:
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 0)
+                    m_resume.assert_not_called()
+                    self.assertEqual(json.loads(buf.getvalue())["skipped"][0]["skipped_reason"], "STATE_CHANGED")
+
+                # (d) 鎖內重驗發現來源 worktree 變更
+                moved_it = rp.SessionAuditItem("src-0001", "P1", "p1", "demo", other_ws, "RUN_STATE_IDLE", "PAUSED_INTERRUPTED", "mid", 1.0, 2)
+                with mock.patch.object(rp, "audit_sessions", side_effect=[([paused_it], stats_stub), ([moved_it], stats_stub)]), \
+                     mock.patch.object(rp, "resume_single_session") as m_resume:
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 0)
+                    m_resume.assert_not_called()
+                    self.assertEqual(json.loads(buf.getvalue())["skipped"][0]["skipped_reason"], "WORKTREE_CHANGED")
+
+                # (e) 鎖內重驗 RPC 失敗時 fail-closed 並釋放鎖
+                with mock.patch.object(rp, "audit_sessions", side_effect=[([paused_it], stats_stub), rp.LoopbackRpcError("RPC_DOWN", "boom")]), \
+                     mock.patch.object(rp, "resume_single_session") as m_resume:
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 1)
+                    m_resume.assert_not_called()
+                with rg.WorktreeDispatchLock(ws, lock_dir=lock_dir, cooldown_sec=0) as wt_check:
+                    self.assertTrue(wt_check.acquired)
+
+                # (f) resume_single_session 拋出例外時仍須立即釋放雙層鎖
+                with mock.patch.object(rp, "audit_sessions", return_value=([paused_it], stats_stub)), \
+                     mock.patch.object(rp, "resume_single_session", side_effect=RuntimeError("rpc crash")):
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 1)
+                with rg.WorktreeDispatchLock(ws, lock_dir=lock_dir, cooldown_sec=0) as wt_check, \
+                     rg.SourceDispatchLock("src-0001", lock_dir=lock_dir, cooldown_sec=0) as src_check:
+                    self.assertTrue(wt_check.acquired)
+                    self.assertTrue(src_check.acquired)
+
+                # (g) 派發成功但收據寫入失敗時，必須保留 ok=True 與 spawned_cid 並回報 receipt_error
+                with mock.patch.object(rp, "audit_sessions", return_value=([paused_it], stats_stub)), \
+                     mock.patch.object(rp, "resume_single_session", return_value={"ok": True, "source_cid": "src-0001", "spawned_cid": "child-ok", "spawned_title": "Child", "project": "demo", "via": "conversation-service"}), \
+                     mock.patch.object(rg.SourceDispatchLock, "record_dispatched", side_effect=OSError("disk full")), \
+                     mock.patch.object(rg.WorktreeDispatchLock, "record_dispatched", side_effect=OSError("readonly")):
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["resume_paused.py", "--resume", "--dispatch-cooldown-sec", "0", "--json"]):
+                        with redirect_stdout(buf):
+                            rc = rp.main()
+                    self.assertEqual(rc, 0)
+                    res_json = json.loads(buf.getvalue())
+                    self.assertTrue(res_json["ok"])
+                    self.assertTrue(res_json["resumed"][0]["ok"])
+                    self.assertEqual(res_json["resumed"][0]["spawned_cid"], "child-ok")
+                    self.assertIn("source_lock: disk full", res_json["resumed"][0]["receipt_error"])
+                    self.assertIn("worktree_lock: readonly", res_json["resumed"][0]["receipt_error"])
 
 
 if __name__ == "__main__":

@@ -52,8 +52,8 @@ def _lock_key_for_cid(cid: str) -> str:
     return session_key_for_cid((cid or "").strip().lower())
 
 
-def normalize_worktree_key(path: str) -> str:
-    """展開本機 file:// URI、~ 與 symlink 為標準絕對路徑並正規化 NFC，避免同一 worktree 因路徑形式差異繞過檢查。"""
+def _realpath_expanded(path: str) -> str:
+    """展開本機 file:// URI、~ 與 symlink 為原始實體路徑，不改寫 Unicode 正規化以免破壞 Linux 區分位元組的檔案系統查詢。"""
     raw = (path or "").strip()
     if not raw:
         return ""
@@ -66,11 +66,22 @@ def normalize_worktree_key(path: str) -> str:
             raw = raw[1:]
         if not raw:
             return ""
-    return unicodedata.normalize("NFC", os.path.realpath(os.path.expanduser(raw)))
+    return os.path.realpath(os.path.expanduser(raw))
+
+
+def normalize_worktree_key(path: str) -> str:
+    """展開本機 file:// URI、~ 與 symlink 為標準絕對路徑；僅在 macOS/Windows 套用 NFC 以保留 Linux NFD 原始拼法。"""
+    resolved = _realpath_expanded(path)
+    if not resolved:
+        return ""
+    # Linux 檔案系統以位元組精確比對，強制 NFC 會把 NFD 目錄改寫成不存在的路徑而導致 .git 探測與鎖檔分裂
+    if sys.platform in ("darwin", "win32"):
+        return unicodedata.normalize("NFC", resolved)
+    return resolved
 
 
 def _resolve_git_worktree_root(norm_path: str) -> str:
-    """沿實體路徑向上尋找最近 .git 邊界（支援尚未建立或深層子目錄與懸空符號連結），同時隔離巢狀獨立 worktree。"""
+    """沿原始實體路徑一路向上尋找最近 .git 邊界直到檔案系統根目錄，避免深層子目錄（>32 層）逃逸碰撞防護。"""
     if not norm_path:
         return norm_path
     cur = norm_path
@@ -80,7 +91,7 @@ def _resolve_git_worktree_root(norm_path: str) -> str:
         if not parent or parent == cur:
             return norm_path
         cur = parent
-    for _ in range(32):
+    while True:
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
@@ -91,13 +102,13 @@ def _resolve_git_worktree_root(norm_path: str) -> str:
 
 
 def _collision_key(path: str) -> str:
-    """產生衝突比對鍵：解析 git worktree 根目錄並在大小寫不敏感平台（macOS/Windows）摺疊大小寫。"""
-    norm = normalize_worktree_key(path)
-    if not norm:
+    """產生衝突比對鍵：先用原始實體路徑解析 git worktree 根目錄，再於 macOS/Windows 套用 NFC 與小寫摺疊。"""
+    resolved = _realpath_expanded(path)
+    if not resolved:
         return ""
-    rooted = _resolve_git_worktree_root(norm)
+    rooted = _resolve_git_worktree_root(resolved)
     if sys.platform in ("darwin", "win32"):
-        return rooted.lower()
+        return unicodedata.normalize("NFC", rooted).lower()
     return rooted
 
 
