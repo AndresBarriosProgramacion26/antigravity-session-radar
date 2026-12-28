@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -14,6 +15,8 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
+import radar_enrich as re_enrich  # noqa: E402
+import radar_guardrails as rg  # noqa: E402
 import resume_paused as rp  # noqa: E402
 
 
@@ -25,7 +28,12 @@ def _write_transcript(brain_root: str, cid: str, events: list) -> None:
             f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
 
-def main() -> int:
+def main(argv: list | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline synthetic benchmark for Antigravity Session Radar.")
+    parser.add_argument("--enrich", action="store_true", help="Run read-only cross-layer enrichment in synthetic workspace.")
+    parser.add_argument("--export-svg", default="", help="Optional path to write synthetic fleet overview SVG.")
+    args = parser.parse_args(argv)
+
     now = 1798280000.0
     iso_old = "2026-12-26T07:00:00Z"
     iso_recent = "2026-12-26T10:00:00Z"
@@ -181,14 +189,41 @@ def main() -> int:
             conversations=conversations,
             now_epoch=now,
         )
-        targets = rp.select_targets(items, cid_filters=[], include_waiting=False)
+        raw_targets = rp.select_targets(items, cid_filters=[], include_waiting=False)
+        targets, skipped_collisions = rg.detect_worktree_collisions(
+            items,
+            raw_targets,
+            explicit_cid_mode=False,
+            allow_collision=False,
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+        if args.enrich:
+            en_map = re_enrich.enrich_sessions(items, anchor_root=anc, with_reviewlatch=False)
+        if args.export_svg:
+            svg_dir = os.path.dirname(os.path.abspath(args.export_svg))
+            if svg_dir:
+                os.makedirs(svg_dir, exist_ok=True)
+            with open(args.export_svg, "w", encoding="utf-8") as svg_f:
+                svg_f.write(re_enrich.render_fleet_svg(items, stats, elapsed_ms))
+
         print(rp.format_markdown_report(items, stats, elapsed_ms, include_done=False))
+        if args.enrich:
+            enriched_active = [
+                f"`{it.cid[:8]}` drift={en_map.get(it.cid, {}).get('anchor_git_drift')}"
+                for it in items
+                if it.category != "DONE"
+            ]
+            print(f"\nCross-layer enrichment attached ({len(enriched_active)} active): " + ", ".join(enriched_active))
         print(
             f"\nSafe auto-resume targets selected ({len(targets)}): "
             + ", ".join(f"`{t.cid[:8]}` ({t.category})" for t in targets)
         )
+        if skipped_collisions:
+            print(
+                f"Worktree collisions held back ({len(skipped_collisions)}): "
+                + ", ".join(f"`{s['cid'][:8]}` ({s['skipped_reason']})" for s in skipped_collisions)
+            )
         print("Protected from blind auto-resume: `9c15d883` (WAITING_USER), `d302a119` (BLOCKED_GATE)")
     return 0
 

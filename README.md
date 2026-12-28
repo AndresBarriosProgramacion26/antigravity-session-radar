@@ -50,6 +50,8 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 ## Security & Operational Guardrails
 
 - **SSRF-Hardened Loopback RPC**: `validate_loopback_url()` parses and verifies `ipaddress.ip_address(...).is_loopback` (`127.0.0.1` / `::1`) and blocks all HTTP redirects (`_NoRedirectHandler`), ensuring `ANTIGRAVITY_CSRF_TOKEN` can never leak to non-loopback endpoints.
+- **Worktree Collision Guard & Atomic Dispatch Locks (`radar_guardrails.py`)**: `--scan` flags `⚠️同目錄衝突` (`worktree_conflicts`) when active leaves or running subagents share a git worktree; `--resume` holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` collisions (override with `--allow-worktree-collision` or pick one with `--cid <prefix>`) and guards live dispatches with OS-level `SourceDispatchLock` & `WorktreeDispatchLock` (`--dispatch-cooldown-sec`, default `30`s).
+- **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
 - **Graceful Degradation**: Works seamlessly with or without `Compaction Guard`; falls back automatically to native `ConversationService/CreateConversation` with `resumed-from:<cid>` lineage tags.
@@ -90,7 +92,11 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid a1b2c3d4 --cross-vendor-review --prompt "繼續修並重審"
 
-# 6. Bulk-archive historical superseded IDLE parent conversations
+# 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG export
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
+  --scan --enrich --with-reviewlatch --export-svg /tmp/fleet-overview.svg
+
+# 7. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
 ```
 

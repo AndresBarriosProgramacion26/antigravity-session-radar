@@ -1,4 +1,4 @@
-<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/auto_archive_hook.py。 -->
+<!-- 檔案用途：記錄 Antigravity Session Radar 的架構設計決策、複雜度分析、安全邊界與排除之替代方案；所在層：根目錄；主要關聯：scripts/resume_paused.py、scripts/radar_guardrails.py、scripts/radar_enrich.py、scripts/auto_archive_hook.py。 -->
 # Technical Architecture (`TECHNICAL.md`)
 
 ## 1. Problem Statement & Complexity Analysis
@@ -59,6 +59,22 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
 - **PR Review SSOT**: `antigravity-session-radar` strictly owns deterministic session discovery, safety-gated parallel resume, and `O(1)` auto-archiving. By default, bulk `--resume` never touches `BLOCKED_GATE` sessions. When the user explicitly targets a specific `BLOCKED_GATE` session with a continue-fixing instruction (or passes `--cross-vendor-review`), `build_effective_continue_prompt()` retains its idempotent runtime policy hook for compatibility, while [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) serves as the Single Source of Truth for PR delivery gates, cross-vendor review loops, receipt trust, and fallback rules.
 - **Backward-Compatible Plugin ID & Path**: The repository display name and URLs are `Antigravity Session Radar` (`sunpochin/antigravity-session-radar`), while the local install directory (`~/.gemini/config/plugins/agy-session-radar`), `plugin.json` `"name"`, and `hooks.json` key intentionally remain `agy-session-radar` so existing installed hooks never break.
 
+### 2.6 Worktree Collision Guard & Dual-Layer Atomic Dispatch Locks (`radar_guardrails.py`)
+
+When resuming multiple paused sessions in parallel, two distinct concurrency hazards exist:
+1. **Worktree Write Collision**: Two sessions targeting the same checked-out repository directory (or subdirectory of the same `.git` worktree) can overwrite each other's uncommitted edits. `detect_worktree_collisions()` resolves paths via `normalize_worktree_key()` and `_resolve_git_worktree_root()` (walking up to 32 levels to the nearest `.git` marker while keeping nested `.worktrees/*` isolated) and holds back:
+   - `CONFLICT_RUNNING_WORKTREE` when any active `RUNNING` leaf, aged `RUNNING` session, or `RUNNING` subagent occupies that worktree (`caller_cid` is excluded from blocking itself so `--resume` invoked from inside an active workspace can still resume sibling paused sessions).
+   - `CONFLICT_SHARED_WORKTREE` when $\ge 2$ candidate targets share the same worktree (single-target `--cid <prefix>` passes cleanly if no `RUNNING` occupant exists; `--allow-worktree-collision` overrides explicitly).
+2. **Cross-Process Stampede (`SourceDispatchLock` + `WorktreeDispatchLock`)**: Parallel terminal invocations acquire non-blocking exclusive OS file locks (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows) plus bounded JSON cooldown receipts (`--dispatch-cooldown-sec`, default `30.0`s for both source CID and worktree locks when wired from CLI; standalone `WorktreeDispatchLock` defaults to `15.0`s) inside a `0o700` private lock directory (`~/.antigravity-anchors/.radar-locks`, `AGY_SESSION_RADAR_LOCK_DIR`, or per-UID temp fallback for default mode; explicit lock paths fail closed on unsafe symlink/ownership checks).
+
+### 2.7 Opt-In Cross-Layer Probe & Fleet SVG Exporter (`radar_enrich.py`)
+
+To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cross-layer telemetry is strictly opt-in behind `--enrich` (and `--with-reviewlatch`):
+- **Git Worktree Freshness**: Runs read-only `git --no-optional-locks -C <ws>` (1.5 s timeout, cached per normalized worktree) to attach `git_branch`, `git_head`, `git_dirty`, and `branch_merged`.
+- **Compaction Guard State & Drift Seam**: Performs `O(1)` read-only lookup (`<= 32 KB`) against `<anchor_root>/.state-v4/**` for `last_ctx_tokens` / `near_context_cliff` (`>= 260000`), and compares anchor `Base Commit` against `git_head` for `anchor_git_drift`.
+- **ReviewLatch Thin Adapter**: When `--with-reviewlatch` is passed and a GitHub PR URL is detected in the tail/user request, invokes `[reviewlatch, "status", num, "--repo", owner/repo, "--json"]` (5 s timeout) to attach `pr_number` and `pr_ready` without duplicating ReviewLatch policy.
+- **Zero-Dep Fleet SVG (`--export-svg`)**: `render_fleet_svg()` emits an XML-escaped (`html.escape`) dark-mode SVG overview card showing collapsed lineage metrics, 6-state distribution bars, collision badges, and enrichment tags.
+
 ## 3. Rejected Alternatives
 
 1. **Markdown-Only Prompt Instructions (`SKILL.md` without deterministic Python)**:
@@ -69,3 +85,7 @@ Antigravity invokes `Stop` and `SessionStart` hooks synchronously on every turn/
    - *Rejected*: `RUN_STATE_IDLE` includes completed tasks, architectural option prompts waiting for human selection (`WAITING_USER`), and release/review safety gates (`BLOCKED_GATE`). Blind resumption causes unauthorized actions or wasted tokens.
 4. **Duplicating Cross-Vendor PR Review & Fallback Playbooks in Session-Radar Docs**:
    - *Rejected*: Maintaining model CLI commands and quota fallback ladders across both this repository and `reviewlatch` creates drift. Session docs defer PR delivery and review-gate specifications to `sunpochin/reviewlatch` as the SSOT.
+5. **Running Git / External CLIs During Default `--scan`**:
+   - *Rejected*: Spawning `git` or `reviewlatch` across dozens of repositories on every scan would push latency from ~0.1 s into multi-second territory. Isolating cross-layer probes behind explicit `--enrich` / `--with-reviewlatch` preserves sub-second default discovery.
+6. **Normalizing Unicode Before Parsing Markdown Fences**:
+   - *Rejected*: Applying NFKC or `Cf` removal prior to fence/heading detection lets fullwidth `｀｀｀` / `＃＃＃` or zero-width-split backticks mimic real Markdown structure. Fences are parsed on raw line-normalized text first, and `NFKD → Mn/Cf/Cc strip → NFKC` runs afterwards for prose classification.
