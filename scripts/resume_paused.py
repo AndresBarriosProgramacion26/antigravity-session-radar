@@ -2529,6 +2529,8 @@ def select_targets(
     items: List[SessionAuditItem],
     cid_filters: List[str],
     include_waiting: bool,
+    min_age_minutes: float = 0.0,
+    now_epoch: Optional[float] = None,
 ) -> List[SessionAuditItem]:
     if cid_filters:
         prefixes = [c.strip().lower() for c in cid_filters if c.strip()]
@@ -2552,7 +2554,12 @@ def select_targets(
     allowed = set(AUTO_RESUMABLE_STATES)
     if include_waiting:
         allowed.add("WAITING_USER")
-    return [it for it in items if it.category in allowed]
+    eligible = [it for it in items if it.category in allowed]
+    if min_age_minutes <= 0:
+        return eligible
+    # 未知時間無法確認冷卻期已過，批次續跑時保守略過，仍可用 --cid 明確指定。
+    cutoff = (time.time() if now_epoch is None else now_epoch) - min_age_minutes * 60
+    return [it for it in eligible if 0 < it.update_epoch <= cutoff]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2566,6 +2573,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--archive-after-stop", default="", help="Internal background worker: archive source CID once IDLE and child exists.")
     parser.add_argument("--verify-child", default="", help="Internal background worker: child CID to verify before archiving source.")
     parser.add_argument("--cid", action="append", default=[], help="Target specific conversation ID or prefix (repeatable).")
+    parser.add_argument(
+        "--min-age-minutes", type=float, default=0.0,
+        help="Bulk resume only sessions at least this many minutes old. Positive values skip unknown timestamps; --cid and scan output are unaffected.",
+    )
     parser.add_argument("--include-waiting", action="store_true", help="Also resume WAITING_USER sessions during bulk --resume.")
     parser.add_argument("--include-done", action="store_true", help="Include DONE sessions in --scan output.")
     parser.add_argument("--prompt", default="", help="Custom continuation prompt.")
@@ -2582,6 +2593,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     args = parser.parse_args(argv)
+
+    if not math.isfinite(args.min_age_minutes) or args.min_age_minutes < 0:
+        parser.error("--min-age-minutes must be finite and non-negative.")
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -2706,7 +2720,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     try:
-        raw_targets = select_targets(items, args.cid, args.include_waiting)
+        raw_targets = select_targets(items, args.cid, args.include_waiting, args.min_age_minutes)
     except AmbiguousCidError as exc:
         err_payload = {
             "ok": False,
@@ -2853,7 +2867,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "skipped_reason": "WORKTREE_CHANGED",
                             "reason": "取得派發鎖後來源對話之 worktree 已變更，未持有新目錄鎖故已暫緩",
                         }
-                    if not select_targets([live_item], args.cid, args.include_waiting):
+                    if not select_targets([live_item], args.cid, args.include_waiting, args.min_age_minutes):
                         return {
                             "_skipped": True,
                             "cid": live_item.cid,
