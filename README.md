@@ -6,7 +6,7 @@
 
 **Sub-second deterministic discovery, safety-gated parallel resume, and `O(1)` auto-archiving for multi-window Antigravity sessions.**
 
-[繁體中文](README.zh-TW.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md)
+[繁體中文](README.zh-TW.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md) · [Contributing](CONTRIBUTING.md)
 
 When running parallel coding agents across multiple repositories and handoff chains in Google Antigravity, asking an LLM agent to *"find and resume all paused conversations"* natively degrades into an `O(N²)` multi-turn hunt across `ListConversations`, raw `.jsonl` transcripts, and handoff anchor directories.
 
@@ -21,7 +21,15 @@ In real multi-project workloads (80+ active/historical sessions across 6+ genera
 | Cumulative discovery tokens | ~5.12M input tokens | **0 discovery tokens** (< 2 KB Markdown summary) | **~100% eliminated** |
 | Superseded parent cleanup | Manual sidebar archiving | **Automatic `< 1 ms` `Stop` / `SessionStart` hook** | Zero sidebar clutter |
 
+<p align="center">
+  <img src="assets/hero-radar-flow.svg" alt="Antigravity Session Radar architecture and multi-turn LLM hunt comparison" width="100%" />
+</p>
+
 ## Try it in 30 seconds
+
+<p align="center">
+  <img src="assets/radar-demo.gif" alt="Antigravity Session Radar offline 65-session terminal demo" width="100%" />
+</p>
 
 Requires Python 3.9+ (standard library only — **zero external dependencies**). No live Antigravity instance or credentials are needed for the synthetic benchmark and test suite:
 
@@ -76,6 +84,9 @@ Installs `plugin.json`, `hooks.json` (`Stop` + `SessionStart` auto-archiver), `s
 # 1. Read-only sub-second radar scan
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan
 
+# 1b. Mobile brief mode (<=15 lines: running / review / blocked + one-click resume command)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --mobile
+
 # 2. Preview parallel resume actions without spawning sessions
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --dry-run
 
@@ -88,7 +99,7 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 
 # 5. Resume a specific BLOCKED_GATE session with explicit human authorization (PR review & fallback rules live in sunpochin/reviewlatch)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
-  --resume --cid a1b2c3d4 --cross-vendor-review --prompt "繼續修並重審"
+  --resume --cid a1b2c3d4 --cross-vendor-review --prompt "Continue fixing and re-reviewing"
 
 # 6. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
