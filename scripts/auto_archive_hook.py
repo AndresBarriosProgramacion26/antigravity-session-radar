@@ -49,7 +49,9 @@ def main() -> int:
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
-    except ValueError:
+    except (ValueError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict):
         payload = {}
 
     event = str(payload.get("hookEventName") or "")
@@ -65,10 +67,12 @@ def main() -> int:
                 try:
                     with open(relay_fp, "r", encoding="utf-8") as f:
                         rel = json.load(f)
-                    child_cid = str(rel.get("spawned_cid") or "").strip()
-                    if child_cid and child_cid != cid:
-                        spawn_detached_archiver(cid, child_cid)
-                except (OSError, ValueError):
+                    if isinstance(rel, dict):
+                        rel_src = str(rel.get("source_cid") or "").strip()
+                        child_cid = str(rel.get("spawned_cid") or "").strip()
+                        if (not rel_src or rel_src == cid) and child_cid and child_cid != cid:
+                            spawn_detached_archiver(cid, child_cid)
+                except (OSError, ValueError, RecursionError):
                     pass
         elif event == "SessionStart":
             # 雙重保險：當新對話啟動時，若上一棒父對話仍未封存，同樣觸發背景安全封存
@@ -77,10 +81,12 @@ def main() -> int:
                 try:
                     with open(binding_fp, "r", encoding="utf-8") as f:
                         bnd = json.load(f)
-                    parent_cid = str(bnd.get("parent_cid") or "").strip()
-                    if parent_cid and parent_cid != cid:
-                        spawn_detached_archiver(parent_cid, cid)
-                except (OSError, ValueError):
+                    if isinstance(bnd, dict):
+                        bnd_spawned = str(bnd.get("spawned_cid") or "").strip()
+                        parent_cid = str(bnd.get("parent_cid") or "").strip()
+                        if (not bnd_spawned or bnd_spawned == cid) and parent_cid and parent_cid != cid:
+                            spawn_detached_archiver(parent_cid, cid)
+                except (OSError, ValueError, RecursionError):
                     pass
 
     # 嚴格遵守 Antigravity protojson 輸出契約：Stop 需回傳 decision != "continue"
