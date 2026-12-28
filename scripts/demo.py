@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
 import tempfile
 import time
+from typing import List, Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -25,7 +27,11 @@ def _write_transcript(brain_root: str, cid: str, events: list) -> None:
             f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline synthetic benchmark for Antigravity Session Radar.")
+    parser.add_argument("--mobile", action="store_true", help="Print the <=15-line mobile brief mode instead of the full table.")
+    args = parser.parse_args(argv)
+
     now = 1798280000.0
     iso_old = "2026-12-26T07:00:00Z"
     iso_recent = "2026-12-26T10:00:00Z"
@@ -184,12 +190,15 @@ def main() -> int:
         targets = rp.select_targets(items, cid_filters=[], include_waiting=False)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        print(rp.format_markdown_report(items, stats, elapsed_ms, include_done=False))
-        print(
-            f"\nSafe auto-resume targets selected ({len(targets)}): "
-            + ", ".join(f"`{t.cid[:8]}` ({t.category})" for t in targets)
-        )
-        print("Protected from blind auto-resume: `9c15d883` (WAITING_USER), `d302a119` (BLOCKED_GATE)")
+        if args.mobile:
+            print(rp.format_mobile_brief(items, stats, elapsed_ms))
+        else:
+            print(rp.format_markdown_report(items, stats, elapsed_ms, include_done=False))
+            print(
+                f"\nSafe auto-resume targets selected ({len(targets)}): "
+                + ", ".join(f"`{t.cid[:8]}` ({t.category})" for t in targets)
+            )
+            print("Protected from blind auto-resume: `9c15d883` (WAITING_USER), `d302a119` (BLOCKED_GATE)")
     return 0
 
 

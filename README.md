@@ -84,6 +84,9 @@ Installs `plugin.json`, `hooks.json` (`Stop` + `SessionStart` auto-archiver), `s
 # 1. Read-only sub-second radar scan
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan
 
+# 1b. Mobile brief mode (<=15 lines: running / review / blocked + one-click resume command)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --mobile
+
 # 2. Preview parallel resume actions without spawning sessions
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --dry-run
 

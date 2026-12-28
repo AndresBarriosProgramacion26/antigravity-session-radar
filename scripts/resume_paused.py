@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -31,6 +32,77 @@ AUTO_RESUMABLE_STATES = {
     "PAUSED_INTERRUPTED",
     "PAUSED_PENDING_RELAY",
 }
+MOBILE_BRIEF_MAX_LINES = 15
+DEFAULT_SCAN_LIMIT = 80
+DEFAULT_MAX_AGE_HOURS = 72.0
+_MOBILE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+_MOBILE_SPACE_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f\x85\u2028\u2029]")
+_MOBILE_STATUS_TAGS = {
+    "RUNNING": "執行中",
+    "WAITING_USER": "待拍板",
+    "DONE": "已交付",
+    "BLOCKED_GATE": "閘門",
+    "PAUSED_INTERRUPTED": "中斷",
+    "PAUSED_PENDING_RELAY": "交棒",
+    "PAUSED_UNSTARTED": "未啟",
+}
+
+
+class AmbiguousCidError(ValueError):
+    """--cid 前綴命中多筆非執行中對話時拋出，強制 fail-closed 避免誤傷其他對話。"""
+
+    def __init__(self, prefix: str, matches: List["SessionAuditItem"]) -> None:
+        self.prefix = prefix
+        self.matches = matches
+        sample = ", ".join(it.cid for it in matches[:5])
+        suffix = f" (and {len(matches) - 5} more)" if len(matches) > 5 else ""
+        super().__init__(
+            f"CID prefix '{prefix}' matched {len(matches)} sessions: {sample}{suffix}. Use a full CID."
+        )
+
+
+def _format_shell_path(
+    raw_path: str,
+    *,
+    home_dir: Optional[str] = None,
+    use_realpath: bool = True,
+) -> str:
+    """安全跳脫執行路徑；位於家目錄下時保留未引號 ~/ 以維持跨機可攜性與隱私。"""
+    if not use_realpath and os.sep not in raw_path and (not os.altsep or os.altsep not in raw_path):
+        return shlex.quote(raw_path)
+
+    # 腳本檔用 realpath 追回實際安裝目錄；Python 執行檔僅用 abspath，避免破壞 venv 的 pyvenv.cfg 解析
+    resolved_path = os.path.realpath(raw_path) if use_realpath else os.path.abspath(raw_path)
+    raw_home = home_dir if home_dir is not None else os.environ.get("HOME", "")
+    if raw_home:
+        base_home = os.path.realpath(raw_home) if use_realpath else os.path.abspath(raw_home)
+        if os.path.isabs(base_home) and base_home != os.sep:
+            try:
+                if os.path.commonpath([base_home, resolved_path]) == base_home:
+                    rel = os.path.relpath(resolved_path, base_home)
+                    if rel != ".":
+                        # ~ 必須留在引號外並緊接 /，POSIX shell 才會展開家目錄，僅對相對後綴做 shlex.quote
+                        return "~/" + shlex.quote(rel)
+            except ValueError:
+                pass
+    return shlex.quote(resolved_path)
+
+
+def _resolve_default_mobile_script_cmd(
+    *,
+    script_path: Optional[str] = None,
+    python_exe: Optional[str] = None,
+    home_dir: Optional[str] = None,
+) -> str:
+    """由實際執行中的腳本位置推導指令，同時支援 plugin 與 standalone 安裝路徑。"""
+    py = (python_exe if python_exe is not None else sys.executable) or "python3"
+    target = script_path if script_path is not None else __file__
+    py_tok = _format_shell_path(py, home_dir=home_dir, use_realpath=False)
+    script_tok = _format_shell_path(target, home_dir=home_dir, use_realpath=True)
+    return f"{py_tok} {script_tok}"
+
+
+DEFAULT_MOBILE_SCRIPT_CMD = _resolve_default_mobile_script_cmd()
 
 DEFAULT_CONTINUE_PROMPT = (
     "請接續前次未完成的已授權任務範圍，先確認目前分支／worktree 與相關檔案狀態，直接完成剩餘實作、驗證與交付回報；"
@@ -1131,8 +1203,8 @@ def list_recent_conversations(limit: int, ls_address: Optional[str] = None, csrf
 
 def audit_sessions(
     *,
-    limit: int = 80,
-    max_age_hours: float = 72.0,
+    limit: int = DEFAULT_SCAN_LIMIT,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
     caller_cid: Optional[str] = None,
     brain_root: Optional[str] = None,
     config_root: Optional[str] = None,
@@ -1413,6 +1485,295 @@ def format_markdown_report(
     return "\n".join(lines)
 
 
+def _sanitize_mobile_text(text: str, max_len: int) -> str:
+    # 先壓平所有空白／控制字元／Unicode 行分隔符並截斷，最後才跳脫反斜線，避免截斷劈開 \\ 導致連結毀損
+    cleaned = _MOBILE_CONTROL_RE.sub(" ", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = cleaned.replace("[", "(").replace("]", ")").replace("|", "/")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max(1, max_len - 1)] + "…"
+    return cleaned.replace("\\", "\\\\")
+
+
+def _md_inline_code(text: str) -> str:
+    # 若內容含反引號，依 CommonMark 改用更長反引號圍欄，避免破壞手機版 Markdown 程式碼區塊
+    runs = re.findall(r"`+", text)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    needs_pad = text.startswith("`") or text.endswith("`") or (
+        bool(text) and text.startswith(" ") and text.endswith(" ")
+    )
+    if needs_pad:
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _format_mobile_cid_display(cid: str) -> str:
+    compact = _MOBILE_CONTROL_RE.sub(" ", cid or "")
+    compact = re.sub(r"\s+", " ", compact).strip()[:8] or "?"
+    return _md_inline_code(compact)
+
+
+def _sanitize_conversation_uri(cid: str) -> str:
+    cleaned = _MOBILE_CONTROL_RE.sub("", cid or "").strip()
+    return urllib.parse.quote(cleaned, safe="-_.~:")
+
+
+def _is_valid_cid_for_cmd(cid: str) -> bool:
+    # 含空白或控制字元（含換行）的 CID 一律拒絕產生指令，防止突破 15 行上限與複製貼上異常
+    return bool(cid) and _MOBILE_SPACE_OR_CONTROL_RE.search(cid) is None
+
+
+def _is_single_line_script_cmd(script_cmd: str) -> bool:
+    return bool(script_cmd) and _MOBILE_CONTROL_RE.search(script_cmd) is None
+
+
+def _format_scope_args(
+    *,
+    limit: int = DEFAULT_SCAN_LIMIT,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+) -> str:
+    age_val = float(max_age_hours)
+    if not math.isfinite(age_val):
+        raise ValueError("max_age_hours must be finite")
+    parts: List[str] = []
+    lim_val = int(limit)
+    if lim_val != DEFAULT_SCAN_LIMIT:
+        lim_str = str(lim_val)
+        parts.append(
+            f"--limit={shlex.quote(lim_str)}" if lim_val < 0 else f"--limit {shlex.quote(lim_str)}"
+        )
+    if age_val != DEFAULT_MAX_AGE_HOURS:
+        age_str = str(int(age_val)) if age_val.is_integer() else f"{age_val:g}"
+        parts.append(
+            f"--max-age-hours={shlex.quote(age_str)}"
+            if age_val < 0
+            else f"--max-age-hours {shlex.quote(age_str)}"
+        )
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _enforce_mobile_line_cap(lines: List[str], max_lines: int) -> str:
+    # 最後一層防線：壓平任何殘留行分隔符，確保實際物理行數嚴格不超過 max_lines
+    flattened = [_MOBILE_CONTROL_RE.sub(" ", line) for line in lines]
+    return "\n".join(flattened[: max(0, max_lines)])
+
+
+def _classify_mobile_buckets(
+    items: List[SessionAuditItem],
+) -> Tuple[List[SessionAuditItem], List[SessionAuditItem], List[SessionAuditItem]]:
+    running = sorted(
+        (it for it in items if it.category == "RUNNING"),
+        key=lambda it: -it.update_epoch,
+    )
+    # 待驗收優先把需人類拍板的 WAITING_USER 排在最近完成的 DONE 之前，避免被大量已完成對話洗掉
+    review = sorted(
+        (it for it in items if it.category in {"WAITING_USER", "DONE"}),
+        key=lambda it: (0 if it.category == "WAITING_USER" else 1, -it.update_epoch),
+    )
+    blocked_order = {
+        "BLOCKED_GATE": 0,
+        "PAUSED_INTERRUPTED": 1,
+        "PAUSED_PENDING_RELAY": 2,
+        "PAUSED_UNSTARTED": 3,
+    }
+    blocked = sorted(
+        (it for it in items if it.category in blocked_order),
+        key=lambda it: (blocked_order[it.category], -it.update_epoch),
+    )
+    return running, review, blocked
+
+
+def _build_mobile_refresh_line(script_cmd: str, scope_suffix: str, note: str = "") -> str:
+    if not _is_single_line_script_cmd(script_cmd):
+        return "⚡ 指令路徑含控制字元，已略過自動指令"
+    return f"⚡ 重整戰報：{_md_inline_code(f'{script_cmd} --scan --mobile{scope_suffix}')}{note}"
+
+
+def _build_mobile_resume_commands(
+    review: List[SessionAuditItem],
+    blocked: List[SessionAuditItem],
+    script_cmd: str,
+    *,
+    limit: int = DEFAULT_SCAN_LIMIT,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+) -> List[str]:
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    if not _is_single_line_script_cmd(script_cmd):
+        return ["⚡ 指令路徑含控制字元，已略過自動指令"]
+
+    auto_resumable = [it for it in blocked if it.category in AUTO_RESUMABLE_STATES]
+    gated = [it for it in blocked if it.category == "BLOCKED_GATE"]
+    waiting = [it for it in review if it.category == "WAITING_USER"]
+
+    def _session_cmd(label: str, cid: str, tail: str) -> str:
+        # 完整 CID + --cid=shlex.quote(cid) 可同時消除前綴撞碼、shell 注入與前導減號旗標注入
+        if not _is_valid_cid_for_cmd(cid):
+            return f"⚡ {label}：CID 含異常字元，已略過自動指令"
+        quoted_cid = shlex.quote(cid)
+        return f"⚡ {label}：{_md_inline_code(f'{script_cmd} --resume{scope_suffix} --cid={quoted_cid} {tail}')}"
+
+    if auto_resumable:
+        cmds = [f"⚡ 續跑卡住：{_md_inline_code(f'{script_cmd} --resume{scope_suffix}')}"]
+        if gated:
+            cmds.append(_session_cmd("閘門續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"'))
+        elif waiting:
+            cmds.append(_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"'))
+        return cmds
+    if gated:
+        return [_session_cmd("授權續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"')]
+    if waiting:
+        return [_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"')]
+    return [_build_mobile_refresh_line(script_cmd, scope_suffix, note="（目前無需續跑）")]
+
+
+def format_mobile_brief(
+    items: List[SessionAuditItem],
+    stats: Dict[str, int],
+    elapsed_ms: float,
+    *,
+    max_lines: int = MOBILE_BRIEF_MAX_LINES,
+    script_cmd: Optional[str] = None,
+    limit: int = DEFAULT_SCAN_LIMIT,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+) -> str:
+    """輸出 <=15 行的手機極簡戰報，依預算保留進行中／待驗收／卡住三欄與底部一鍵續跑指令。"""
+    resolved_cmd = DEFAULT_MOBILE_SCRIPT_CMD if script_cmd is None else script_cmd
+    running, review, blocked = _classify_mobile_buckets(items)
+    cmd_lines = _build_mobile_resume_commands(
+        review,
+        blocked,
+        resolved_cmd,
+        limit=limit,
+        max_age_hours=max_age_hours,
+    )
+
+    # 先扣掉表頭、三個區段標題與底部續跑指令的固定行數，確保一鍵指令絕不會被截斷
+    fixed_lines = 1 + 3 + len(cmd_lines)
+    non_empty_count = sum(1 for bucket in (running, review, blocked) if bucket)
+    if len(cmd_lines) == 2 and (max_lines - fixed_lines) < non_empty_count:
+        cmd_lines = cmd_lines[:1]
+        fixed_lines = 1 + 3 + len(cmd_lines)
+
+    item_budget = max(0, max_lines - fixed_lines)
+    buckets = {"blocked": blocked, "review": review, "running": running}
+    alloc = {"blocked": 0, "review": 0, "running": 0}
+    priority_order = ("blocked", "review", "running")
+
+    # 1. 先讓每個非空欄位至少顯示 1 筆，避免有資料卻完全看不見
+    for key in priority_order:
+        if item_budget <= 0:
+            break
+        if buckets[key]:
+            alloc[key] = 1
+            item_budget -= 1
+
+    # 2. 再依卡住 > 待驗收 > 進行中的建議配額補足（預設上限 4 / 3 / 2）
+    target_caps = {"blocked": 4, "review": 3, "running": 2}
+    for key in priority_order:
+        if item_budget <= 0:
+            break
+        cap = min(len(buckets[key]), target_caps[key])
+        add = min(item_budget, max(0, cap - alloc[key]))
+        alloc[key] += add
+        item_budget -= add
+
+    # 3. 若有欄位為空而仍有剩餘預算，順移給其他仍有未顯示項目的欄位
+    while item_budget > 0:
+        progressed = False
+        for key in priority_order:
+            if item_budget <= 0:
+                break
+            if alloc[key] < len(buckets[key]):
+                alloc[key] += 1
+                item_budget -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    lines = [
+        f"📡 Radar 戰報 ({elapsed_ms:.0f}ms)｜進行中 {len(running)}｜待驗收 {len(review)}｜卡住 {len(blocked)}"
+    ]
+    sections = (
+        ("running", "▶", "進行中"),
+        ("review", "✅", "待驗收"),
+        ("blocked", "🚧", "卡住"),
+    )
+    for key, icon, label in sections:
+        bucket = buckets[key]
+        shown = alloc[key]
+        if not bucket:
+            lines.append(f"{icon} {label} (0)：無")
+            continue
+        if shown < len(bucket):
+            lines.append(f"{icon} {label} ({len(bucket)}，前 {shown})")
+        else:
+            lines.append(f"{icon} {label} ({len(bucket)})")
+        for it in bucket[:shown]:
+            tag = _MOBILE_STATUS_TAGS.get(it.category, _sanitize_mobile_text(it.category, 12))
+            proj = _sanitize_mobile_text(it.project_name, 12)
+            title = _sanitize_mobile_text(it.title, 24)
+            cid_md = _format_mobile_cid_display(it.cid)
+            uri_cid = _sanitize_conversation_uri(it.cid)
+            lines.append(f"- {cid_md} [{tag}] {proj}｜[{title}](conversation://{uri_cid})")
+
+    lines.extend(cmd_lines)
+    return _enforce_mobile_line_cap(lines, max_lines)
+
+
+def format_mobile_resume_results(
+    results: List[Dict[str, Any]],
+    elapsed_ms: float,
+    *,
+    dry_run: bool = False,
+    max_lines: int = MOBILE_BRIEF_MAX_LINES,
+    script_cmd: Optional[str] = None,
+    limit: int = DEFAULT_SCAN_LIMIT,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+) -> str:
+    """輸出 <=15 行的手機極簡續跑結果，失敗項目排最前確保錯誤訊息絕不被截斷。"""
+    resolved_cmd = DEFAULT_MOBILE_SCRIPT_CMD if script_cmd is None else script_cmd
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    ok_cnt = sum(1 for r in results if r.get("ok"))
+    fail_cnt = len(results) - ok_cnt
+    mode_tag = "DRY-RUN " if dry_run else ""
+
+    ordered = sorted(results, key=lambda r: 0 if not r.get("ok") else 1)
+    header = f"📡 {mode_tag}續跑結果 ({elapsed_ms:.0f}ms)｜成功 {ok_cnt}｜失敗 {fail_cnt}"
+    refresh_line = _build_mobile_refresh_line(resolved_cmd, scope_suffix)
+    if max_lines <= 1:
+        return _enforce_mobile_line_cap([header], max_lines)
+
+    item_slots = max(0, max_lines - 2)
+    truncated = 0
+    if len(ordered) > item_slots:
+        visible_slots = max(0, item_slots - 1)
+        truncated = len(ordered) - visible_slots
+        visible = ordered[:visible_slots]
+    else:
+        visible = ordered
+
+    lines = [header]
+    for r in visible:
+        cid_md = _format_mobile_cid_display(str(r.get("source_cid") or ""))
+        proj = _sanitize_mobile_text(str(r.get("project") or ""), 12)
+        if r.get("ok"):
+            scid = str(r.get("spawned_cid") or "")
+            stitle = _sanitize_mobile_text(str(r.get("spawned_title") or r.get("title") or ""), 20)
+            if scid and scid != "(dry-run)":
+                link = f"[{stitle}](conversation://{_sanitize_conversation_uri(scid)})"
+            else:
+                link = stitle
+            via = _sanitize_mobile_text(str(r.get("via") or ""), 16)
+            lines.append(f"- {cid_md} [OK] {proj}｜{link} ({via})")
+        else:
+            err = _sanitize_mobile_text(str(r.get("error") or "unknown error"), 28)
+            lines.append(f"- {cid_md} [FAIL] {proj}｜{err}")
+    if truncated > 0:
+        lines.append(f"… 另有 {truncated} 筆已省略")
+    lines.append(refresh_line)
+    return _enforce_mobile_line_cap(lines, max_lines)
+
+
 def select_targets(
     items: List[SessionAuditItem],
     cid_filters: List[str],
@@ -1420,12 +1781,23 @@ def select_targets(
 ) -> List[SessionAuditItem]:
     if cid_filters:
         prefixes = [c.strip().lower() for c in cid_filters if c.strip()]
-        return [
-            it
-            for it in items
-            if it.category != "RUNNING"
-            and any(it.cid.lower().startswith(p) for p in prefixes)
-        ]
+        non_running = [it for it in items if it.category != "RUNNING"]
+        selected: List[SessionAuditItem] = []
+        seen: Set[str] = set()
+        for prefix in prefixes:
+            # 先嘗試完整 CID 精確匹配，否則前綴撞到多筆非執行中對話時必須 fail-closed
+            exact = [it for it in non_running if it.cid.lower() == prefix]
+            if len(exact) == 1:
+                matched = exact
+            else:
+                matched = [it for it in non_running if it.cid.lower().startswith(prefix)]
+                if len(matched) > 1:
+                    raise AmbiguousCidError(prefix, matched)
+            for it in matched:
+                if it.cid not in seen:
+                    seen.add(it.cid)
+                    selected.append(it)
+        return selected
     allowed = set(AUTO_RESUMABLE_STATES)
     if include_waiting:
         allowed.add("WAITING_USER")
@@ -1448,11 +1820,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--prompt", default="", help="Custom continuation prompt.")
     parser.add_argument("--cross-vendor-review", action="store_true", help="Attach cross-vendor re-review and quota-limit fallback policy to continuation prompt.")
     parser.add_argument("--model", default="", help="Override model for spawned sessions.")
-    parser.add_argument("--limit", type=int, default=80, help="Max conversations to fetch (default: 80).")
-    parser.add_argument("--max-age-hours", type=float, default=72.0, help="Only inspect sessions updated within N hours (default: 72).")
+    parser.add_argument("--limit", type=int, default=DEFAULT_SCAN_LIMIT, help="Max conversations to fetch (default: 80).")
+    parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Only inspect sessions updated within N hours (default: 72).")
     parser.add_argument("--dry-run", action="store_true", help="Preview resume actions without creating conversations.")
+    parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     args = parser.parse_args(argv)
+
+    if not math.isfinite(args.max_age_hours):
+        err_detail = "--max-age-hours must be a finite number."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
 
     t0 = time.perf_counter()
     if args.archive_after_stop:
@@ -1493,41 +1874,92 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.resume:
         if args.json:
-            print(
-                json.dumps(
+            payload: Dict[str, Any] = {
+                "ok": True,
+                "elapsed_ms": round(elapsed_ms, 1),
+                "stats": stats,
+                "sessions": [
                     {
-                        "ok": True,
-                        "elapsed_ms": round(elapsed_ms, 1),
-                        "stats": stats,
-                        "sessions": [
-                            {
-                                "cid": it.cid,
-                                "title": it.title,
-                                "project_id": it.project_id,
-                                "project_name": it.project_name,
-                                "workspace_path": it.workspace_path,
-                                "category": it.category,
-                                "reason": it.reason,
-                                "step_count": it.step_count,
-                                "model": it.model,
-                            }
-                            for it in items
-                            if args.include_done or it.category != "DONE"
-                        ],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
+                        "cid": it.cid,
+                        "title": it.title,
+                        "project_id": it.project_id,
+                        "project_name": it.project_name,
+                        "workspace_path": it.workspace_path,
+                        "category": it.category,
+                        "reason": it.reason,
+                        "step_count": it.step_count,
+                        "model": it.model,
+                    }
+                    for it in items
+                    if args.include_done or it.category != "DONE"
+                ],
+            }
+            if args.mobile:
+                payload["mobile_brief"] = format_mobile_brief(
+                    items,
+                    stats,
+                    elapsed_ms,
+                    limit=args.limit,
+                    max_age_hours=args.max_age_hours,
+                )
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif args.mobile:
+            print(
+                format_mobile_brief(
+                    items,
+                    stats,
+                    elapsed_ms,
+                    limit=args.limit,
+                    max_age_hours=args.max_age_hours,
                 )
             )
         else:
             print(format_markdown_report(items, stats, elapsed_ms, include_done=args.include_done))
         return 0
 
-    targets = select_targets(items, args.cid, args.include_waiting)
-    if not targets:
-        msg = {"ok": True, "elapsed_ms": round(elapsed_ms, 1), "resumed": [], "message": "No matching paused sessions to resume."}
+    try:
+        targets = select_targets(items, args.cid, args.include_waiting)
+    except AmbiguousCidError as exc:
+        err_payload = {
+            "ok": False,
+            "error_code": "AMBIGUOUS_CID",
+            "detail": str(exc),
+            "prefix": exc.prefix,
+            "matches": [it.cid for it in exc.matches],
+        }
         if args.json:
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [AMBIGUOUS_CID]: {exc}", file=sys.stderr)
+        return 2
+
+    if not targets:
+        msg: Dict[str, Any] = {
+            "ok": True,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "resumed": [],
+            "message": "No matching paused sessions to resume.",
+        }
+        if args.json:
+            if args.mobile:
+                msg["mobile_brief"] = format_mobile_brief(
+                    items,
+                    stats,
+                    elapsed_ms,
+                    limit=args.limit,
+                    max_age_hours=args.max_age_hours,
+                )
             print(json.dumps(msg, ensure_ascii=False, indent=2))
+        elif args.mobile:
+            print(
+                format_mobile_brief(
+                    items,
+                    stats,
+                    elapsed_ms,
+                    limit=args.limit,
+                    max_age_hours=args.max_age_hours,
+                )
+            )
         else:
             print(format_markdown_report(items, stats, elapsed_ms, include_done=False))
             print("\n無符合自動續跑條件的 `PAUSED_*` 對話（停在 `WAITING_USER` / `BLOCKED_GATE` 的對話已受安全保護略過；若要強制指定請加 `--cid <prefix> --prompt \"...\"`）。")
@@ -1565,11 +1997,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     total_ms = (time.perf_counter() - t0) * 1000.0
     if args.json:
+        res_payload: Dict[str, Any] = {
+            "ok": all(r.get("ok") for r in results),
+            "elapsed_ms": round(total_ms, 1),
+            "resumed": results,
+        }
+        if args.mobile:
+            res_payload["mobile_brief"] = format_mobile_resume_results(
+                results,
+                total_ms,
+                dry_run=args.dry_run,
+                limit=args.limit,
+                max_age_hours=args.max_age_hours,
+            )
+        print(json.dumps(res_payload, ensure_ascii=False, indent=2))
+    elif args.mobile:
         print(
-            json.dumps(
-                {"ok": all(r.get("ok") for r in results), "elapsed_ms": round(total_ms, 1), "resumed": results},
-                ensure_ascii=False,
-                indent=2,
+            format_mobile_resume_results(
+                results,
+                total_ms,
+                dry_run=args.dry_run,
+                limit=args.limit,
+                max_age_hours=args.max_age_hours,
             )
         )
     else:

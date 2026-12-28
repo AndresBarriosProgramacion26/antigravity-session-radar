@@ -41,6 +41,7 @@
 git clone https://github.com/sunpochin/antigravity-session-radar.git
 cd antigravity-session-radar
 python3 scripts/demo.py
+python3 scripts/demo.py --mobile   # 手機極簡戰報模式（<=15 行：進行中／待驗收／卡住＋一鍵續跑指令）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
