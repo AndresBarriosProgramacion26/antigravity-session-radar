@@ -25,6 +25,10 @@ _BASE_COMMIT_RE = re.compile(
     r"(?:^|\n)\s*[-*]?\s*\*{0,2}Base Commit\*{0,2}\s*:\s*`?([0-9a-fA-F]{7,40})`?",
     re.IGNORECASE,
 )
+_BRANCH_RE = re.compile(
+    r"(?:^|\n)\s*[-*]?\s*\*{0,2}Branch\*{0,2}\s*:\s*`?([^\s`\n]+)`?",
+    re.IGNORECASE,
+)
 _GITHUB_PR_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]*)/([A-Za-z0-9][A-Za-z0-9_.-]*)/pull/(\d+)"
 )
@@ -115,27 +119,40 @@ def _find_state_v4_file(anchor_root: str, skey: str) -> str:
     return ""
 
 
-def _read_anchor_base_commit(incoming_relay: Optional[Dict[str, Any]]) -> str:
+def _read_anchor_git_ref(incoming_relay: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """優先讀取不可變 snapshot_path（退回 anchor_path）取得交接時的 Base Commit 與 Branch。"""
     if not incoming_relay:
-        return ""
-    direct = str(incoming_relay.get("base_commit") or incoming_relay.get("head_commit") or "").strip()
-    if direct and re.fullmatch(r"[0-9a-fA-F]{7,40}", direct):
-        return direct
-    for key in ("anchor_path", "snapshot_path"):
+        return "", ""
+    direct_commit = str(incoming_relay.get("base_commit") or incoming_relay.get("head_commit") or "").strip()
+    if direct_commit and not re.fullmatch(r"[0-9a-fA-F]{7,40}", direct_commit):
+        direct_commit = ""
+    direct_branch = str(incoming_relay.get("branch") or incoming_relay.get("git_branch") or "").strip()
+    if direct_commit and direct_branch:
+        return direct_commit, direct_branch
+
+    # 必須先讀不可變的 snapshot_path（.snapshots/<digest>.md），再退回可變動的 anchor_path，避免後續覆寫掩蓋原始交接狀態。
+    for key in ("snapshot_path", "anchor_path"):
         fp = str(incoming_relay.get(key) or "")
-        if not fp or not os.path.isfile(fp):
+        if not fp or not os.path.isfile(fp) or os.path.islink(fp):
             continue
         try:
             if os.path.getsize(fp) > MAX_ANCHOR_READ_BYTES:
                 continue
             with open(fp, "r", encoding="utf-8", errors="replace") as f:
                 txt = f.read(MAX_ANCHOR_READ_BYTES)
-            m = _BASE_COMMIT_RE.search(txt)
-            if m:
-                return m.group(1).strip()
+            m_commit = _BASE_COMMIT_RE.search(txt)
+            m_branch = _BRANCH_RE.search(txt)
+            file_commit = m_commit.group(1).strip() if m_commit else ""
+            file_branch = m_branch.group(1).strip() if m_branch else ""
+            if file_commit or file_branch:
+                return direct_commit or file_commit, direct_branch or file_branch
         except OSError:
             continue
-    return ""
+    return direct_commit, direct_branch
+
+
+def _read_anchor_base_commit(incoming_relay: Optional[Dict[str, Any]]) -> str:
+    return _read_anchor_git_ref(incoming_relay)[0]
 
 
 def _probe_compaction_guard_state(
@@ -144,8 +161,9 @@ def _probe_compaction_guard_state(
     incoming_relay: Optional[Dict[str, Any]],
     git_head_full: str,
     git_head_short: str,
+    git_branch: str = "",
 ) -> Dict[str, Any]:
-    """唯讀讀取 Compaction Guard .state-v4 佔用快取與 Base Commit 漂移狀態（上限 32 KB）。"""
+    """唯讀讀取 Compaction Guard .state-v4 佔用快取與 Base Commit / Branch 漂移狀態（上限 32 KB）。"""
     out: Dict[str, Any] = {}
     if anchor_root and os.path.isdir(anchor_root):
         skey = rg.session_key_for_cid(cid)
@@ -168,19 +186,49 @@ def _probe_compaction_guard_state(
             except (OSError, ValueError, TypeError):
                 pass
 
-    base_commit = _read_anchor_base_commit(incoming_relay)
+    base_commit, anchor_branch = _read_anchor_git_ref(incoming_relay)
     head_cmp = (git_head_full or git_head_short).lower()
+    commit_drift = False
     if base_commit and head_cmp:
         base_low = base_commit.lower()
         out["anchor_base_commit"] = base_commit[:12]
-        out["anchor_git_drift"] = not (head_cmp.startswith(base_low) or base_low.startswith(head_cmp))
-    else:
-        out["anchor_git_drift"] = False
+        commit_drift = not (head_cmp.startswith(base_low) or base_low.startswith(head_cmp))
+
+    # 即使 SHA 相同，若分支切換或進入／離開 detached HEAD 仍屬 Git 狀態漂移。
+    branch_drift = False
+    if anchor_branch:
+        out["anchor_branch"] = anchor_branch
+        if git_branch:
+            norm_anchor = "HEAD" if anchor_branch.lower() in {"head", "detached", "(detached)"} else anchor_branch
+            branch_drift = git_branch != norm_anchor
+
+    out["anchor_git_drift"] = commit_drift or branch_drift
     return out
 
 
-def _probe_reviewlatch(last_reply_tail: str, last_user_text: str) -> Dict[str, Any]:
-    """Thin Adapter：若對話含 GitHub PR URL 且本機裝有 reviewlatch CLI，唯讀查詢其合併就緒狀態。"""
+def _find_reviewlatch_config(workspace_path: str) -> str:
+    """依序尋找 worktree 內 reviewlatch.json / .reviewlatch.json 或 AGY_REVIEWLATCH_CONFIG 環境變數。"""
+    candidates: List[str] = []
+    if workspace_path and os.path.isdir(workspace_path):
+        candidates.extend([
+            os.path.join(workspace_path, "reviewlatch.json"),
+            os.path.join(workspace_path, ".reviewlatch.json"),
+        ])
+    env_cfg = os.getenv("AGY_REVIEWLATCH_CONFIG", "").strip()
+    if env_cfg:
+        candidates.append(env_cfg)
+    for cand in candidates:
+        if os.path.isfile(cand) and not os.path.islink(cand):
+            return cand
+    return ""
+
+
+def _probe_reviewlatch(
+    last_reply_tail: str,
+    last_user_text: str,
+    workspace_path: str = "",
+) -> Dict[str, Any]:
+    """Thin Adapter：若對話含 GitHub PR URL、具備 ReviewLatch 設定檔且本機裝有 reviewlatch CLI，唯讀查詢其合併就緒狀態。"""
     combined = f"{last_user_text}\n{last_reply_tail}"
     matches = list(_GITHUB_PR_RE.finditer(combined))
     if not matches:
@@ -190,13 +238,18 @@ def _probe_reviewlatch(last_reply_tail: str, last_user_text: str) -> Dict[str, A
     if not rl_bin:
         return {}
 
+    cfg_path = _find_reviewlatch_config(workspace_path)
+    if not cfg_path:
+        return {}
+
     last_match = matches[-1]
     owner, repo, pr_num = last_match.group(1), last_match.group(2), last_match.group(3)
     rc, stdout = _run_readonly_cmd(
-        [rl_bin, "status", pr_num, "--repo", f"{owner}/{repo}", "--json"],
+        [rl_bin, "status", pr_num, "--repo", f"{owner}/{repo}", "--config", cfg_path, "--json"],
         timeout=5.0,
     )
-    if rc != 0 or not stdout:
+    # reviewlatch status 在 blocked 時回傳 exit code 1 且仍輸出 JSON，僅非 0/1 視為命令失敗。
+    if rc not in (0, 1) or not stdout:
         return {}
     try:
         data = json.loads(stdout)
@@ -205,12 +258,17 @@ def _probe_reviewlatch(last_reply_tail: str, last_user_text: str) -> Dict[str, A
     if not isinstance(data, dict):
         return {}
 
-    if "ready_to_merge" in data:
+    decision = data.get("decision")
+    if isinstance(decision, dict) and "ready" in decision:
+        ready = bool(decision.get("ready"))
+    elif "ready_to_merge" in data:
         ready = bool(data.get("ready_to_merge"))
     elif "pr_ready" in data:
         ready = bool(data.get("pr_ready"))
+    elif "ready" in data:
+        ready = bool(data.get("ready"))
     else:
-        ready = bool(data.get("ready", False))
+        return {}
 
     return {
         "pr_number": int(pr_num),
@@ -253,6 +311,7 @@ def enrich_sessions(
             getattr(it, "incoming_relay", None),
             git_head_full,
             git_head_short,
+            str(git_info.get("git_branch", "") or ""),
         )
 
         rl_info: Dict[str, Any] = {}
@@ -260,6 +319,7 @@ def enrich_sessions(
             rl_info = _probe_reviewlatch(
                 str(getattr(it, "last_reply_tail", "") or ""),
                 str(getattr(it, "last_user_text", "") or ""),
+                workspace_path=wt_key or ws,
             )
 
         merged_info: Dict[str, Any] = {}

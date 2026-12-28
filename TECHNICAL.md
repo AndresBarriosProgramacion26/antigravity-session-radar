@@ -71,8 +71,8 @@ When resuming multiple paused sessions in parallel, two distinct concurrency haz
 
 To keep default `--scan` latency under 200 ms with zero extra subprocess I/O, cross-layer telemetry is strictly opt-in behind `--enrich` (and `--with-reviewlatch`):
 - **Git Worktree Freshness**: Runs read-only `git --no-optional-locks -C <ws>` (1.5 s timeout, cached per normalized worktree) to attach `git_branch`, `git_head`, `git_dirty`, and `branch_merged`.
-- **Compaction Guard State & Drift Seam**: Performs `O(1)` read-only lookup (`<= 32 KB`) against `<anchor_root>/.state-v4/**` for `last_ctx_tokens` / `near_context_cliff` (`>= 260000`), and compares anchor `Base Commit` against `git_head` for `anchor_git_drift`.
-- **ReviewLatch Thin Adapter**: When `--with-reviewlatch` is passed and a GitHub PR URL is detected in the tail/user request, invokes `[reviewlatch, "status", num, "--repo", owner/repo, "--json"]` (5 s timeout) to attach `pr_number` and `pr_ready` without duplicating ReviewLatch policy.
+- **Compaction Guard State & Drift Seam**: Performs `O(1)` read-only lookup (`<= 32 KB`) against `<anchor_root>/.state-v4/**` for `last_ctx_tokens` / `near_context_cliff` (`>= 260000`), and reads immutable `snapshot_path` before mutable `anchor_path` to compare both `Base Commit` and `Branch` / detached `HEAD` state for `anchor_git_drift`.
+- **ReviewLatch Thin Adapter**: When `--with-reviewlatch` is passed, a GitHub PR URL is detected in the tail/user request, and a config path resolves (`<ws>/reviewlatch.json`, `<ws>/.reviewlatch.json`, or `AGY_REVIEWLATCH_CONFIG`), invokes `[reviewlatch, "status", num, "--repo", owner/repo, "--config", cfg, "--json"]` (5 s timeout), parses `decision.ready` across exit codes `0` and `1` (ready vs. blocked), and attaches `pr_number` and `pr_ready` without duplicating ReviewLatch policy.
 - **Zero-Dep Fleet SVG (`--export-svg`)**: `render_fleet_svg()` emits an XML-escaped (`html.escape`) dark-mode SVG overview card showing collapsed lineage metrics, 6-state distribution bars, collision badges, and enrichment tags.
 
 ## 3. Rejected Alternatives

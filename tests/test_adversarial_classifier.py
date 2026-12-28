@@ -613,13 +613,17 @@ class AdversarialClassifierTests(unittest.TestCase):
             with open(anchor_md, "w", encoding="utf-8") as f:
                 f.write(f"- **Base Commit**: `{base_sha[:10]}`\n")
 
-            # 模擬 reviewlatch CLI
+            with open(os.path.join(repo, "reviewlatch.json"), "w", encoding="utf-8") as f:
+                json.dump({"schemaVersion": 1}, f)
+
+            # 模擬 reviewlatch CLI（驗證必須傳入 --config 且讀取 decision.ready）
             fake_rl = os.path.join(tmp, "fake_reviewlatch.py")
             with open(fake_rl, "w", encoding="utf-8") as f:
                 f.write(
                     "#!/usr/bin/env python3\n"
                     "import json, sys\n"
-                    "print(json.dumps({'ready_to_merge': True, 'pr_number': 77}))\n"
+                    "assert '--config' in sys.argv, f'missing --config: {sys.argv}'\n"
+                    "print(json.dumps({'decision': {'ready': True}, 'snapshot': {'number': 77}}))\n"
                 )
             os.chmod(fake_rl, 0o755)
 
@@ -689,6 +693,116 @@ class AdversarialClassifierTests(unittest.TestCase):
                 self.assertEqual(res_data["resumed"], [])
                 self.assertEqual(len(res_data["skipped"]), 2)
                 self.assertTrue(all(s["skipped_reason"] == "CONFLICT_SHARED_WORKTREE" for s in res_data["skipped"]))
+
+    def test_a4_enrich_cross_seam_config_rc1_snapshot_and_branch_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "git-repo")
+            os.makedirs(repo, exist_ok=True)
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main", repo], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as f:
+                f.write("print('v1')\n")
+            subprocess.run(["git", "-C", repo, "add", "app.py"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", repo, "commit", "-m", "init"], check=True, env=env, stdout=subprocess.DEVNULL)
+            sha1 = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+
+            # 1) 缺 config 時必須直接跳過 reviewlatch（不得執行 CLI）
+            called_flag = os.path.join(tmp, "rl_called.txt")
+            fake_rl = os.path.join(tmp, "fake_rl_rc1.py")
+            with open(fake_rl, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    f"open({called_flag!r}, 'w').write(' '.join(sys.argv))\n"
+                    "if '--config' not in sys.argv:\n"
+                    "    sys.exit(2)\n"
+                    "cfg_idx = sys.argv.index('--config') + 1\n"
+                    "if not os.path.isfile(sys.argv[cfg_idx]):\n"
+                    "    sys.exit(2)\n"
+                    "print(json.dumps({'schemaVersion': 1, 'decision': {'ready': False, 'reasons': [{'code': 'threads'}]}}))\n"
+                    "sys.exit(1)\n"
+                )
+            os.chmod(fake_rl, 0o755)
+
+            it_no_cfg = rp.SessionAuditItem(
+                cid="rl-nocfg-1",
+                title="No Config",
+                project_id="p1",
+                project_name="demo",
+                workspace_path=repo,
+                run_state="RUN_STATE_IDLE",
+                category="BLOCKED_GATE",
+                reason="blocked",
+                update_epoch=1798280000.0,
+                step_count=1,
+                last_reply_tail="https://github.com/octo/demo/pull/88",
+            )
+            with mock.patch.dict(os.environ, {"AGY_REVIEWLATCH_BIN": fake_rl, "AGY_REVIEWLATCH_CONFIG": ""}):
+                out_no_cfg = re_enrich.enrich_sessions([it_no_cfg], anchor_root=tmp, with_reviewlatch=True)
+            self.assertNotIn("pr_number", out_no_cfg["rl-nocfg-1"])
+            self.assertFalse(os.path.exists(called_flag))
+
+            # 2) 提供 .reviewlatch.json 且 rc == 1（blocked PR）時，必須解析 decision.ready=False 而非丟棄結果
+            dot_cfg = os.path.join(repo, ".reviewlatch.json")
+            with open(dot_cfg, "w", encoding="utf-8") as f:
+                json.dump({"schemaVersion": 1}, f)
+            with mock.patch.dict(os.environ, {"AGY_REVIEWLATCH_BIN": fake_rl, "AGY_REVIEWLATCH_CONFIG": ""}):
+                out_blocked = re_enrich.enrich_sessions([it_no_cfg], anchor_root=tmp, with_reviewlatch=True)
+            self.assertEqual(out_blocked["rl-nocfg-1"]["pr_number"], 88)
+            self.assertIs(out_blocked["rl-nocfg-1"]["pr_ready"], False)
+            self.assertTrue(os.path.exists(called_flag))
+
+            # 3) AGY_REVIEWLATCH_CONFIG 後備路徑亦應生效
+            os.remove(dot_cfg)
+            env_cfg = os.path.join(tmp, "env-reviewlatch.json")
+            with open(env_cfg, "w", encoding="utf-8") as f:
+                json.dump({"schemaVersion": 1}, f)
+            with mock.patch.dict(os.environ, {"AGY_REVIEWLATCH_BIN": fake_rl, "AGY_REVIEWLATCH_CONFIG": env_cfg}):
+                out_env_cfg = re_enrich.enrich_sessions([it_no_cfg], anchor_root=tmp, with_reviewlatch=True)
+            self.assertEqual(out_env_cfg["rl-nocfg-1"]["pr_number"], 88)
+            self.assertIs(out_env_cfg["rl-nocfg-1"]["pr_ready"], False)
+
+            # 4) snapshot_path 優先於可變動的 anchor_path；同 SHA 不同分支或 detached HEAD 必須偵測到 anchor_git_drift
+            subprocess.run(["git", "-C", repo, "checkout", "-b", "feat/branch-a"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            snap_md = os.path.join(tmp, "snapshot.md")
+            mutable_anchor_md = os.path.join(tmp, "mutable_anchor.md")
+            with open(snap_md, "w", encoding="utf-8") as f:
+                f.write(f"- **Base Commit**: `{sha1[:12]}`\n- **Branch**: `main`\n")
+            with open(mutable_anchor_md, "w", encoding="utf-8") as f:
+                # 模擬後續寫入將可變 anchor 覆寫為當前分支，仍不可掩蓋不可變 snapshot 的原始狀態
+                f.write(f"- **Base Commit**: `{sha1[:12]}`\n- **Branch**: `feat/branch-a`\n")
+
+            it_branch_drift = rp.SessionAuditItem(
+                cid="drift-br-1",
+                title="Branch Drift",
+                project_id="p1",
+                project_name="demo",
+                workspace_path=repo,
+                run_state="RUN_STATE_IDLE",
+                category="PAUSED_INTERRUPTED",
+                reason="paused",
+                update_epoch=1798280000.0,
+                step_count=1,
+                incoming_relay={"snapshot_path": snap_md, "anchor_path": mutable_anchor_md},
+            )
+            res_br = re_enrich.enrich_sessions([it_branch_drift], anchor_root=tmp)
+            self.assertTrue(res_br["drift-br-1"]["anchor_git_drift"])
+
+            # 切回與 snapshot 完全一致的分支與 SHA，應為無漂移
+            subprocess.run(["git", "-C", repo, "checkout", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            res_clean = re_enrich.enrich_sessions([it_branch_drift], anchor_root=tmp)
+            self.assertFalse(res_clean["drift-br-1"]["anchor_git_drift"])
+
+            # 切為 detached HEAD（SHA 仍與 Base Commit 相同），但 snapshot 記錄的是 main -> 必須報漂移
+            subprocess.run(["git", "-C", repo, "checkout", "--detach", "HEAD"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            res_detached = re_enrich.enrich_sessions([it_branch_drift], anchor_root=tmp)
+            self.assertTrue(res_detached["drift-br-1"]["anchor_git_drift"])
 
 
 if __name__ == "__main__":
