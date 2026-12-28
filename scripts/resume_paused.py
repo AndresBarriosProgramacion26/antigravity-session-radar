@@ -2555,10 +2555,57 @@ def select_targets(
     return [it for it in items if it.category in allowed]
 
 
+def doctor(as_json: bool) -> int:
+    root = os.path.expanduser("~/.gemini/config")
+    scripts = ("scripts/resume_paused.py", "scripts/auto_archive_hook.py",
+               "scripts/radar_guardrails.py", "scripts/radar_enrich.py")
+    layouts = {
+        "plugin": ("plugins/agy-session-radar", ("plugin.json", "hooks.json", "skills/resume-paused/SKILL.md")),
+        "standalone": ("skills/resume-paused", ("SKILL.md",)),
+    }
+    missing = {}
+    for mode, (folder, files) in layouts.items():
+        missing[mode] = [name for name in files + scripts
+                         if not os.path.isfile(os.path.join(root, folder, name))]
+
+    # 驗證錯誤可能含有原始網址或憑證，只回報狀態。
+    address = os.getenv("ANTIGRAVITY_LS_ADDRESS")
+    status = "unset"
+    if address is not None:
+        try:
+            validate_loopback_url(address)
+            status = "loopback"
+        except (LoopbackRpcError, ValueError):
+            status = "invalid"
+
+    anchor = os.path.expanduser(os.getenv("COMPACTION_GUARD_ANCHOR_ROOT") or "~/.antigravity-anchors")
+    python_ok = sys.version_info >= (3, 9)
+    report = {
+        "ok": python_ok and status != "invalid",
+        "python": sys.version.split()[0],
+        "python_ok": python_ok,
+        "missing_files": missing,
+        "anchor_present": os.path.isdir(anchor),
+        "address": status,
+        "csrf_token_set": bool(os.getenv("ANTIGRAVITY_CSRF_TOKEN")),
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("Python", report["python"], "OK" if python_ok else "requires 3.9+")
+        for mode, names in missing.items():
+            print(mode + ":", "missing " + ", ".join(names) if names else "installed")
+        print("Compaction Guard:", "present" if report["anchor_present"] else "warning: optional anchors absent")
+        print("ANTIGRAVITY_LS_ADDRESS:", status)
+        print("ANTIGRAVITY_CSRF_TOKEN set:", report["csrf_token_set"])
+    return 0 if report["ok"] else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Sub-second deterministic scanner and parallel resumer for paused Antigravity sessions."
     )
+    parser.add_argument("--doctor", action="store_true", help="Check local installation and RPC settings offline.")
     parser.add_argument("--scan", action="store_true", help="Scan and classify active leaf sessions (default).")
     parser.add_argument("--resume", action="store_true", help="Resume matching paused leaf sessions in parallel.")
     parser.add_argument("--archive-superseded", action="store_true", help="Archive all IDLE conversations already superseded by a successor.")
@@ -2582,6 +2629,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     args = parser.parse_args(argv)
+    if args.doctor:
+        return doctor(args.json)
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
