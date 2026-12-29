@@ -1190,8 +1190,8 @@ class ResumePausedTests(unittest.TestCase):
             self._make_item(str(epoch), "PAUSED_INTERRUPTED", update_epoch=epoch)
             for epoch in (0, -1, 939, 940, 941, 1001)
         ]
-        self.assertEqual(rp.select_targets(items, [], False), items)
-        self.assertEqual(rp.select_targets(items, [], False, 1, 1000), items[2:4])
+        self.assertEqual(rp.select_targets(items, [], False), sorted(items, key=lambda it: -it.update_epoch))
+        self.assertEqual(rp.select_targets(items, [], False, 1, 1000), [items[3], items[2]])
         self.assertEqual(rp.select_targets(items, ["941"], False, 1, 1000), [items[4]])
         self.assertEqual(rp.select_targets(items, [], False, 1, 0), [])
 
