@@ -103,6 +103,12 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             "_URL_RE",
             "_CONFUSABLE_HOMOGLYPHS",
             "_BLANK_FILLERS_RE",
+            "_EOF_CONTRACT_MAX_BYTES",
+            "_EOF_CONTRACT_ALLOWED_STATES",
+            "_EOF_CONTRACT_ALLOWED_KEYS",
+            "_EOF_CONTRACT_RE",
+            "EofStateContract",
+            "parse_eof_state_contract",
             "_strip_invisible_unicode",
             "_strip_fenced_code",
             "_strip_indented_code_blocks",
@@ -144,6 +150,7 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             "_ANCHOR_TRUNCATED_SENTINEL",
             "_SEC5_COUNT_WORDS",
             "_SEC5_HEADING_RE",
+            "extract_anchor_section5",
             "read_anchor_section5",
         }
 
