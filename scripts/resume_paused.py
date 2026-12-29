@@ -44,6 +44,7 @@ from radar_rpc import (  # noqa: E402
     parse_iso_epoch,
     validate_loopback_url,
 )
+import radar_telemetry as rt  # noqa: E402
 import radar_text_hygiene  # noqa: E402
 from radar_text_hygiene import (  # noqa: E402
     CROSS_VENDOR_REVIEW_POLICY_BODY,
@@ -256,6 +257,7 @@ def archive_after_stop_worker(
     anchor_root: Optional[str] = None,
     max_wait_sec: float = 4.0,
     now_epoch: Optional[float] = None,
+    dry_run: bool = False,
     rpc_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
@@ -267,8 +269,12 @@ def archive_after_stop_worker(
     if not src or src == child:
         return {"ok": False, "reason": "INVALID_SOURCE_OR_SELF"}
 
-    anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
-    brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
+    anc_dir = os.path.expanduser(
+        anchor_root or os.getenv("COMPACTION_GUARD_ANCHOR_ROOT") or "~/.antigravity-anchors"
+    )
+    brain_dir = os.path.expanduser(
+        brain_root or os.getenv("ANTIGRAVITY_BRAIN_ROOT") or "~/.gemini/antigravity/brain"
+    )
 
     # 若未顯式傳入 child，嘗試由 O(1) relay 紀錄反查；必須同時驗證 source_cid 與 spawned_cid 完全相符
     relay_ts = 0.0
@@ -355,34 +361,51 @@ def archive_after_stop_worker(
     except LoopbackRpcError as exc:
         return {"ok": False, "reason": f"CHILD_CHECK_FAILED:{exc.code}"}
 
-    # 輪詢等待舊對話從 RUNNING 轉為 IDLE（通常 Stop 返回後 <0.5 秒即完成狀態切換）
+    # 輪詢等待舊對話從 RUNNING 轉為 IDLE（通常 Stop 返回後 <0.5 秒即完成狀態切換）；
+    # 每次「檢查 archived -> UpdateConversation」均以單父對話鎖序列化，並在 sleep 前釋放鎖，
+    # 確保 Stop 與 SessionStart 並發重疊時只有唯一 worker 執行狀態轉換與計數。
     deadline = time.monotonic() + max(0.5, max_wait_sec)
     while True:
+        lock_wait = max(1.0, (deadline - time.monotonic()) + 1.0)
         try:
-            src_resp = rpc("GetConversation", {"conversationId": src})
-            src_conv = (
-                _as_dict(src_resp.get("conversation")) or src_resp
-                if isinstance(src_resp, dict)
-                else {}
-            )
-            if not isinstance(src_conv, dict) or not src_conv.get("id"):
-                return {"ok": False, "reason": "SOURCE_NOT_FOUND"}
-            # 不可將畸形 annotations / state / runState 靜默正規化為未封存的 IDLE，必須先驗證再決定封存。
-            src_ann = _optional_dict(src_conv.get("annotations"))
-            if src_ann is None:
-                return {"ok": False, "reason": "INVALID_SOURCE_ANNOTATIONS"}
-            if src_ann.get("archived"):
-                return {"ok": True, "cid": src, "already_archived": True}
-            src_state = _optional_dict(src_conv.get("state"))
-            if src_state is None:
-                return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
-            rs = _validated_run_state(src_state)
-            if rs is None:
-                return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
-            if rs == "RUN_STATE_IDLE":
-                return archive_conversation(src) if rpc_fn is None else archive_conversation(src, rpc_fn=rpc_fn)
+            with rg.ParentArchiveLock(
+                src,
+                anchor_root=anc_dir,
+                timeout_sec=lock_wait,
+                dry_run=dry_run,
+            ) as arc_lock:
+                if not arc_lock.acquired:
+                    return {"ok": False, "reason": arc_lock.reason or "ARCHIVE_LOCK_TIMEOUT"}
+                src_resp = rpc("GetConversation", {"conversationId": src})
+                src_conv = (
+                    _as_dict(src_resp.get("conversation")) or src_resp
+                    if isinstance(src_resp, dict)
+                    else {}
+                )
+                if not isinstance(src_conv, dict) or not src_conv.get("id"):
+                    return {"ok": False, "reason": "SOURCE_NOT_FOUND"}
+                # 不可將畸形 annotations / state / runState 靜默正規化為未封存的 IDLE，必須先驗證再決定封存。
+                src_ann = _optional_dict(src_conv.get("annotations"))
+                if src_ann is None:
+                    return {"ok": False, "reason": "INVALID_SOURCE_ANNOTATIONS"}
+                if src_ann.get("archived"):
+                    return {"ok": True, "cid": src, "already_archived": True}
+                src_state = _optional_dict(src_conv.get("state"))
+                if src_state is None:
+                    return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
+                rs = _validated_run_state(src_state)
+                if rs is None:
+                    return {"ok": False, "reason": "INVALID_SOURCE_STATE"}
+                if rs == "RUN_STATE_IDLE":
+                    return (
+                        archive_conversation(src, dry_run=dry_run)
+                        if rpc_fn is None
+                        else archive_conversation(src, dry_run=dry_run, rpc_fn=rpc_fn)
+                    )
         except LoopbackRpcError as exc:
             return {"ok": False, "reason": f"SOURCE_CHECK_FAILED:{exc.code}"}
+        except OSError:
+            return {"ok": False, "reason": "ARCHIVE_LOCK_UNAVAILABLE"}
 
         if time.monotonic() >= deadline:
             return {"ok": False, "reason": "SOURCE_STILL_RUNNING"}
@@ -1913,9 +1936,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--since-last", action="store_true", help="Compare live scan against previous 0o600 state snapshot and highlight transitions.")
     parser.add_argument("--watch", default=None, metavar="SECONDS", help="Read-only periodic scan interval in seconds (> 0) emitting transition deltas.")
     parser.add_argument("--max-iterations", default=None, metavar="INT", help="Max polling iterations for --watch (default: 0 = until SIGINT).")
+    parser.add_argument("--stats", action="store_true", help="Summarize privacy-safe local operational telemetry.")
+    parser.add_argument("--stats-days", default="7.0", metavar="DAYS", help="Time window in days for --stats (default: 7.0).")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    # 串聯 --max-retries 與 --watch/--max-iterations 負號參數正規化，確保 -inf/-1 不被 argparse 誤攔為短旗標
-    args = parser.parse_args(rw.normalize_watch_argv(rcb.normalize_max_retries_argv(argv, sys.argv[1:])))
+    # 依序串聯 --stats-days、--max-retries 與 --watch/--max-iterations 負號參數正規化，確保 -inf/-1 不被 argparse 誤攔為短旗標
+    norm_argv = rt.normalize_cli_argv(argv)
+    norm_argv = rw.normalize_watch_argv(rcb.normalize_max_retries_argv(norm_argv, norm_argv))
+    args = parser.parse_args(norm_argv)
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -1926,19 +1953,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     try:
+        stats_days = rt.parse_stats_days(args.stats_days)
         schedule_cfg = rs.parse_schedule_config(
             max_resume=args.max_resume,
             max_workers=args.max_workers,
             stagger_ms=args.stagger_ms,
         )
         max_retries_val = rcb.validate_max_retries(args.max_retries)
-    except (rs.ScheduleConfigError, rcb.InvalidMaxRetriesError) as exc:
+    except (ValueError, rs.ScheduleConfigError, rcb.InvalidMaxRetriesError) as exc:
         err_detail = str(exc)
         if args.json:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
         else:
             print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
         return 2
+
+    if args.stats:
+        if (
+            args.resume
+            or args.archive_superseded
+            or args.archive_after_stop
+            or args.watch is not None
+            or args.since_last
+        ):
+            err_detail = (
+                "--stats cannot be combined with --resume, --archive-superseded, "
+                "--archive-after-stop, --watch, or --since-last."
+            )
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
+        return rt.handle_stats_cli(stats_days, as_json=args.json)
 
     watch_cfg, watch_err = rw.validate_cli_options(
         since_last=args.since_last,
@@ -1957,7 +2004,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     t0 = time.perf_counter()
     if args.archive_after_stop:
-        res = archive_after_stop_worker(args.archive_after_stop, args.verify_child)
+        res = archive_after_stop_worker(
+            args.archive_after_stop,
+            args.verify_child,
+            dry_run=args.dry_run,
+        )
+        rt.record_from_archive_after_stop(res, (time.perf_counter() - t0) * 1000.0, dry_run=args.dry_run)
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -1969,6 +2021,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
             return 3
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        rt.record_from_archive_superseded(archived, elapsed_ms, dry_run=args.dry_run)
         if args.json:
             print(json.dumps({"ok": True, "elapsed_ms": round(elapsed_ms, 1), "count": len(archived), "archived": archived}, ensure_ascii=False, indent=2))
         else:
@@ -2067,7 +2120,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
                 return 1
-
+        rt.record_from_scan(items, elapsed_ms, dry_run=args.dry_run)
         if args.json:
             sessions_payload = []
             for it in items:
@@ -2172,6 +2225,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     targets, skipped_cap = rs.apply_max_resume_cap(targets, schedule_cfg.max_resume)
     pre_skipped = list(skipped_stalled) + list(skipped_collisions) + list(skipped_cap)
     if not targets and not pre_skipped:
+        rt.record_from_resume(items, [], [], elapsed_ms, dry_run=args.dry_run)
         msg: Dict[str, Any] = {
             "ok": True,
             "elapsed_ms": round(elapsed_ms, 1),
@@ -2367,6 +2421,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     all_skipped = pre_skipped + lock_skipped
     total_ms = (time.perf_counter() - t0) * 1000.0
+    rt.record_from_resume(items, results, all_skipped, total_ms, dry_run=args.dry_run)
     all_ok = all(r.get("ok") for r in results)
     if args.json:
         out_resume: Dict[str, Any] = {

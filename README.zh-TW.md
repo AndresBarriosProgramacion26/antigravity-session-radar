@@ -66,6 +66,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 - **三波紅藍對抗強化分類器**：通過 270 項對抗與配對良性測試案例（[基準報告](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)），100% 攔截 `BLOCKED_GATE` / `WAITING_USER` 並達到 0% 誤報。
 - **選配唯讀跨層探針與 SVG 匯出（`--enrich` / `--with-reviewlatch` / `--export-svg`）**：預設 `--scan` 維持零外部子程序 <200ms；顯式開啟時唯讀探測 Git 分支／合併／髒工作區、Compaction Guard `.state-v4` 懸崖與 ReviewLatch PR 狀態，並匯出暗色系艦隊 SVG 圖卡。
 - **零敏感資訊狀態轉移比對與週期巡檢雷達（`radar_watch.py`：`--since-last` / `--watch`）**：`--since-last` 以 `0o600` 原子寫入最小化狀態快照（`~/.antigravity-anchors/.radar-state.json`，僅存 `cid/category/run_state/step_count/project_id/update_epoch` 六欄，零標題、零提示詞、零路徑落盤），醒目標示 `RUNNING -> BLOCKED_GATE`、`RUNNING -> WAITING_USER`、`RUNNING -> PAUSED_INTERRUPTED`、`RUNNING -> DONE`、`NEW` 與 `DISAPPEARED_OR_ARCHIVED` 變化；`--watch <seconds>`（可搭配 `--max-iterations <int>` 與 `--json` 單行 NDJSON）提供純唯讀週期狀態變化串流。
+- **零個資本機營運指標與統計報表（`radar_telemetry.py`、`--stats`）**：以 `0o600` 權限於 `~/.antigravity-anchors/.radar-telemetry.jsonl` 記錄純數值與狀態枚舉計數（絕不寫入 CID、標題、提示詞或工作區路徑；上限 `2,000` 筆／`512 KB` 自動輪替，支援 `AGY_SESSION_RADAR_TELEMETRY_FILE` 覆寫，並於 `--dry-run` 或 `AGY_SESSION_RADAR_NO_TELEMETRY=1` 時停用），透過 `--stats`（支援 `--stats-days 30` 與 `--json`）一鍵查看實測掃描延遲 `p50`/`p95`、續跑恢復數、舊父對話封存數、防撞鎖攔截數與推估省下之多輪探索 Tokens。
 
 `BLOCKED_GATE` 預設仍受保護，不被批次 `--resume` 誤觸；只有在使用者明確指定 `--cid <id>` 並授權繼續修（例如 `--cross-vendor-review` 或正向未遭否定之 `繼續修`）時，`resume_paused.py` 才會附加精簡續跑提示。
 
