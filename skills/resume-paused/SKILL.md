@@ -42,10 +42,10 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --watch 10 --max-iterations 3 --json
   ```
 
-Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--scan` stays `< 200 ms`):
+Optional read-only cross-layer probe, SVG fleet card, and offline interactive HTML fleet dashboard (opt-in so default `--scan` stays `< 200 ms`):
 
 ```bash
-python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg
+python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg --export-html /tmp/fleet.html
 ```
 
 Optional read-only rule trace and multi-generation lineage DAG visualizer (supports `--json`; `--explain` fails closed with `AMBIGUOUS_CID` / exit code 2 if a prefix matches multiple sessions):

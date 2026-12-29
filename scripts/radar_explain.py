@@ -46,6 +46,7 @@ _EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
         "--max-retries",
         "--dispatch-cooldown-sec",
         "--export-svg",
+        "--export-html",
         "--watch",
         "--max-iterations",
         "--stats-days",
@@ -58,6 +59,8 @@ _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("max_retries", "--max-retries", ("3",)),
     ("stats_days", "--stats-days", ("7.0", "7")),
     ("dispatch_cooldown_sec", "--dispatch-cooldown-sec", ("30.0", "30")),
+    ("export_svg", "--export-svg", ("",)),
+    ("export_html", "--export-html", ("",)),
 )
 _MAX_TREE_INDENT_DEPTH = 32
 
@@ -2659,6 +2662,7 @@ def run_diagnostic_cli(
             ("enrich", "--enrich"),
             ("with_reviewlatch", "--with-reviewlatch"),
             ("export_svg", "--export-svg"),
+            ("export_html", "--export-html"),
             ("mobile", "--mobile"),
             ("since_last", "--since-last"),
             ("stats", "--stats"),

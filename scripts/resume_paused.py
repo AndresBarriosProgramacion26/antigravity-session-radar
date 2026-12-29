@@ -29,6 +29,7 @@ import radar_circuit_breaker as rcb  # noqa: E402
 import radar_enrich as re_enrich  # noqa: E402
 import radar_explain as rx  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
+import radar_html as rh  # noqa: E402
 import radar_rpc  # noqa: E402
 import radar_scheduler as rs  # noqa: E402
 from radar_rpc import (  # noqa: E402
@@ -1933,6 +1934,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--enrich", action="store_true", help="Opt-in read-only probe for git freshness, Compaction Guard .state-v4, and drift.")
     parser.add_argument("--with-reviewlatch", action="store_true", help="Opt-in read-only probe for GitHub PR status via local reviewlatch CLI (enables --enrich).")
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
+    parser.add_argument("--export-html", default="", help="Write offline interactive HTML fleet dashboard to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--since-last", action="store_true", help="Compare live scan against previous 0o600 state snapshot and highlight transitions.")
     parser.add_argument("--watch", default=None, metavar="SECONDS", help="Read-only periodic scan interval in seconds (> 0) emitting transition deltas.")
@@ -2066,6 +2068,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                     os.makedirs(svg_dir, exist_ok=True)
                 with open(args.export_svg, "w", encoding="utf-8") as svg_f:
                     svg_f.write(re_enrich.render_fleet_svg(tick_items, tick_stats, tick_ms))
+            if args.export_html:
+                # 讓 --watch --export-html 每輪同樣同步 stalled_loop 狀態並透過 0o600 原子替換更新，納入執行中子代理的同目錄衝突警示
+                for it in tick_items:
+                    if isinstance(it, SessionAuditItem):
+                        it.stalled_loop = rcb.is_stalled_loop(it, max_retries=max_retries_val)
+                tick_conflicts = rg.annotate_worktree_conflicts(
+                    tick_items + tick_running_subagents,
+                    auto_resumable_states=AUTO_RESUMABLE_STATES,
+                )
+                tick_html = rh.render_fleet_html(
+                    tick_items,
+                    tick_stats,
+                    tick_ms,
+                    script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
+                    limit=args.limit,
+                    max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
+                    conflicts_map=tick_conflicts,
+                )
+                try:
+                    rh.write_fleet_html_atomic(args.export_html, tick_html)
+                except (OSError, ValueError) as exc:
+                    raise rw.SnapshotStateError(str(exc), code="EXPORT_HTML_FAILED") from exc
             return tick_items, tick_stats, tick_ms
 
         return rw.run_watch_loop(
@@ -2118,6 +2143,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         auto_resumable_states=AUTO_RESUMABLE_STATES,
     )
 
+    if args.export_html:
+        # 先於記憶體完成渲染再透過 0o600 原子暫存檔替換寫入，避免 /tmp 預置 symlink 覆寫任意檔案、FIFO 阻塞或預設 0o644 外洩路徑
+        html_doc = rh.render_fleet_html(
+            items,
+            stats,
+            elapsed_ms,
+            script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
+            limit=args.limit,
+            max_age_hours=args.max_age_hours,
+            max_retries=max_retries_val,
+            conflicts_map=conflicts_fallback,
+        )
+        try:
+            rh.write_fleet_html_atomic(args.export_html, html_doc)
+        except (OSError, ValueError) as exc:
+            err_payload = {"ok": False, "error_code": "EXPORT_HTML_FAILED", "detail": str(exc)}
+            if args.json:
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [EXPORT_HTML_FAILED]: {exc}", file=sys.stderr)
+            return 2
+
     if not args.resume:
         since_last_report: Optional[Dict[str, Any]] = None
         if args.since_last:
@@ -2163,6 +2210,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 out_obj["since_last"] = since_last_report
             if args.export_svg:
                 out_obj["svg_path"] = args.export_svg
+            if args.export_html:
+                out_obj["html_path"] = args.export_html
             if args.mobile:
                 mobile_text = format_mobile_brief(
                     items,
@@ -2195,6 +2244,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(format_markdown_report(items, stats, elapsed_ms, include_done=args.include_done))
             if args.export_svg:
                 print(f"\nSVG exported: `{args.export_svg}`")
+            if args.export_html:
+                print(f"\nHTML exported: `{args.export_html}`")
         return 0
 
     try:
@@ -2243,6 +2294,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "message": "No matching paused sessions to resume.",
         }
         if args.json:
+            if args.export_svg:
+                msg["svg_path"] = args.export_svg
+            if args.export_html:
+                msg["html_path"] = args.export_html
             if args.mobile:
                 msg["mobile_brief"] = format_mobile_brief(
                     items,
@@ -2441,6 +2496,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         if args.export_svg:
             out_resume["svg_path"] = args.export_svg
+        if args.export_html:
+            out_resume["html_path"] = args.export_html
         if args.mobile:
             out_resume["mobile_brief"] = format_mobile_resume_results(
                 results,
