@@ -618,8 +618,10 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--max-retries",
         "--dispatch-cooldown-sec",
         "--export-svg",
+        "--export-html",
         "--watch",
         "--max-iterations",
+        "--explain",
     }
 )
 
