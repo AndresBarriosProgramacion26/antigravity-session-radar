@@ -20,7 +20,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import urllib.parse
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# 解析 symlink 指向的真實 scripts 目錄，避免 python3 -P / PYTHONSAFEPATH=1 下找不到同層模組或遭 symlink 目錄遮蔽
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
@@ -28,6 +29,7 @@ import radar_circuit_breaker as rcb  # noqa: E402
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
 import radar_rpc  # noqa: E402
+import radar_scheduler as rs  # noqa: E402
 from radar_rpc import (  # noqa: E402
     MAX_RPC_BYTES,
     LoopbackRpcError,
@@ -1869,11 +1871,11 @@ def select_targets(
                 if it.cid not in seen:
                     seen.add(it.cid)
                     selected.append(it)
-        return selected
+        return rs.order_resume_targets(selected)
     allowed = set(AUTO_RESUMABLE_STATES)
     if include_waiting:
         allowed.add("WAITING_USER")
-    return [it for it in items if it.category in allowed]
+    return rs.order_resume_targets([it for it in items if it.category in allowed])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1894,6 +1896,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--model", default="", help="Override model for spawned sessions.")
     parser.add_argument("--limit", type=int, default=DEFAULT_SCAN_LIMIT, help="Max conversations to fetch (default: 80).")
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Only inspect sessions updated within N hours (default: 72).")
+    parser.add_argument("--max-resume", default=str(rs.DEFAULT_MAX_RESUME), metavar="INT", help="Max paused sessions to resume in one batch (default: 0 = unlimited).")
+    parser.add_argument("--max-workers", default=str(rs.DEFAULT_MAX_WORKERS), metavar="INT", help="Parallel resume worker threads, clamped to 1..16 (default: 6).")
+    parser.add_argument("--stagger-ms", default=str(rs.DEFAULT_STAGGER_MS), metavar="FLOAT", help="Monotonic launch delay in ms between worker submissions (default: 0.0; 0 in --dry-run).")
     parser.add_argument("--dry-run", action="store_true", help="Preview resume actions without creating conversations.")
     parser.add_argument("--max-retries", default=str(rcb.DEFAULT_MAX_RETRIES), help="Max consecutive unprogressed auto-resumes before STALLED_LOOP trips (default: 3; 0 disables).")
     parser.add_argument("--allow-stalled-loop", action="store_true", help="Override STALLED_LOOP retry budget when paired with explicit --cid.")
@@ -1915,8 +1920,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     try:
+        schedule_cfg = rs.parse_schedule_config(
+            max_resume=args.max_resume,
+            max_workers=args.max_workers,
+            stagger_ms=args.stagger_ms,
+        )
         max_retries_val = rcb.validate_max_retries(args.max_retries)
-    except rcb.InvalidMaxRetriesError as exc:
+    except (rs.ScheduleConfigError, rcb.InvalidMaxRetriesError) as exc:
         err_detail = str(exc)
         if args.json:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
@@ -2081,7 +2091,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         explicit_cid_mode=has_explicit_cid,
         allow_collision=args.allow_worktree_collision,
     )
-    pre_skipped = list(skipped_stalled) + list(skipped_collisions)
+    # 依序在斷路器（STALLED_LOOP）與 worktree 衝突防護之後套用優先序與 --max-resume，避免被攔截目標消耗單批配額
+    targets, skipped_cap = rs.apply_max_resume_cap(targets, schedule_cfg.max_resume)
+    pre_skipped = list(skipped_stalled) + list(skipped_collisions) + list(skipped_cap)
     if not targets and not pre_skipped:
         msg: Dict[str, Any] = {
             "ok": True,
@@ -2268,31 +2280,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         res["receipt_error"] = "; ".join(receipt_errors)
                 return res
 
-    results: List[Dict[str, Any]] = []
-    lock_skipped: List[Dict[str, Any]] = []
-    if targets:
-        # 平行派發續跑請求，避免多對話串行等待 RPC
-        with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
-            fut_map = {pool.submit(_dispatch_with_lock, it): it for it in targets}
-            for fut in as_completed(fut_map):
-                it = fut_map[fut]
-                try:
-                    outcome = fut.result()
-                    if outcome.get("_skipped"):
-                        outcome.pop("_skipped", None)
-                        lock_skipped.append(outcome)
-                    else:
-                        results.append(outcome)
-                except Exception as exc:
-                    results.append(
-                        {
-                            "ok": False,
-                            "source_cid": it.cid,
-                            "title": it.title,
-                            "project": it.project_name,
-                            "error": str(exc),
-                        }
-                    )
+    results, lock_skipped = rs.execute_scheduled_dispatches(
+        targets,
+        _dispatch_with_lock,
+        max_workers=schedule_cfg.max_workers,
+        stagger_ms=schedule_cfg.stagger_ms,
+        dry_run=args.dry_run,
+    )
 
     all_skipped = pre_skipped + lock_skipped
     total_ms = (time.perf_counter() - t0) * 1000.0
