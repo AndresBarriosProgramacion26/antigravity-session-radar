@@ -17,13 +17,14 @@ import re
 import shlex
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import urllib.parse
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import radar_circuit_breaker as rcb  # noqa: E402
 import radar_enrich as re_enrich  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
 import radar_rpc  # noqa: E402
@@ -384,7 +385,6 @@ def archive_after_stop_worker(
         time.sleep(0.5)
 
 
-
 @dataclass
 class SessionAuditItem:
     cid: str
@@ -404,6 +404,8 @@ class SessionAuditItem:
     last_reply_tail: str = ""
     worktree_conflicts: List[str] = field(default_factory=list)
     enrichment: Dict[str, Any] = field(default_factory=dict)
+    retry_depth: int = 0
+    stalled_loop: bool = False
 
 
 def _collect_tag_lineage_details(
@@ -1107,6 +1109,7 @@ def audit_sessions(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
     caller_cid: Optional[str] = None,
     brain_root: Optional[str] = None,
     config_root: Optional[str] = None,
@@ -1115,6 +1118,7 @@ def audit_sessions(
     now_epoch: Optional[float] = None,
     extra_running_out: Optional[List[SessionAuditItem]] = None,
 ) -> Tuple[List[SessionAuditItem], Dict[str, int]]:
+    eff_max_retries = rcb.validate_max_retries(max_retries)
     now = time.time() if now_epoch is None else now_epoch
     caller = (
         caller_cid
@@ -1133,10 +1137,10 @@ def audit_sessions(
     )
     supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
     active_cids = {
-        str(conv.get("id") or "").strip()
+        rcb._as_valid_cid(conv.get("id"))
         for conv in convs
         if isinstance(conv, dict)
-        and str(conv.get("id") or "").strip()
+        and rcb._as_valid_cid(conv.get("id"))
         and not _as_dict(conv.get("annotations")).get("archived")
     }
     transcript_cache: Dict[str, TranscriptSummary] = {}
@@ -1157,14 +1161,14 @@ def audit_sessions(
     items: List[SessionAuditItem] = []
 
     convs_by_id = {
-        str(c.get("id") or "").strip(): c
+        rcb._as_valid_cid(c.get("id")): c
         for c in convs
-        if isinstance(c, dict) and str(c.get("id") or "").strip()
+        if isinstance(c, dict) and rcb._as_valid_cid(c.get("id"))
     }
     for conv in convs:
         if not isinstance(conv, dict):
             continue
-        cid = str(conv.get("id") or "").strip()
+        cid = rcb._as_valid_cid(conv.get("id"))
         if not cid or cid == caller:
             continue
         meta = _as_dict(conv.get("metadata"))
@@ -1261,6 +1265,19 @@ def audit_sessions(
     )
     for it in items:
         it.worktree_conflicts = conflicts_map.get(it.cid, [])
+
+    stats["stalled_loops"] = rcb.annotate_retry_depths(
+        items,
+        conversations=convs,
+        brain_root=brain_dir,
+        anchor_root=anc_dir,
+        anchor_store=anchor_store,
+        transcript_cache=transcript_cache,
+        classify_fn=classify_leaf_session,
+        inspect_fn=inspect_transcript,
+        max_retries=eff_max_retries,
+        max_epoch=max_epoch,
+    )
 
     return items, stats
 
@@ -1441,6 +1458,8 @@ def format_markdown_report(
     for it in items:
         counts[it.category] = counts.get(it.category, 0) + 1
 
+    stalled_cnt = sum(1 for it in items if getattr(it, "stalled_loop", False) is True)
+    stalled_summary = f" | **Stalled Loop (`STALLED_LOOP`)**: {stalled_cnt}" if stalled_cnt > 0 else ""
     lines = [
         f"### Session Radar ({elapsed_ms:.0f} ms | listed={stats['listed']}, superseded={stats['superseded_skipped']}, leaves={len(items)})",
         (
@@ -1449,6 +1468,7 @@ def format_markdown_report(
             f"**Waiting/Gate**: {counts.get('WAITING_USER', 0) + counts.get('BLOCKED_GATE', 0)} | "
             f"**Running**: {counts.get('RUNNING', 0)} | "
             f"**Done**: {counts.get('DONE', 0)}"
+            f"{stalled_summary}"
         ),
         "",
     ]
@@ -1472,6 +1492,9 @@ def format_markdown_report(
         if peers:
             peer_tag = ",".join(p[:8] for p in peers[:2])
             safe_reason = f"{safe_reason} ⚠️同目錄衝突:{peer_tag}"
+        retry_badge = rcb.format_scan_retry_badge(it)
+        if retry_badge:
+            safe_reason = f"{safe_reason}{retry_badge}"
         lines.append(
             f"| `{it.cid[:8]}` | `{it.category}` | `{it.project_name[:18]}` | "
             f"{it.step_count} | [{safe_title}](conversation://{it.cid}) | {safe_reason} |"
@@ -1525,6 +1548,7 @@ def _format_scope_args(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> str:
     age_val = float(max_age_hours)
     if not math.isfinite(age_val):
@@ -1542,6 +1566,14 @@ def _format_scope_args(
             f"--max-age-hours={shlex.quote(age_str)}"
             if age_val < 0
             else f"--max-age-hours {shlex.quote(age_str)}"
+        )
+    retries_val = int(max_retries)
+    if retries_val != rcb.DEFAULT_MAX_RETRIES:
+        retries_str = str(retries_val)
+        parts.append(
+            f"--max-retries={shlex.quote(retries_str)}"
+            if retries_val < 0
+            else f"--max-retries {shlex.quote(retries_str)}"
         )
     return (" " + " ".join(parts)) if parts else ""
 
@@ -1566,13 +1598,19 @@ def _classify_mobile_buckets(
     )
     blocked_order = {
         "BLOCKED_GATE": 0,
-        "PAUSED_INTERRUPTED": 1,
-        "PAUSED_PENDING_RELAY": 2,
-        "PAUSED_UNSTARTED": 3,
+        "PAUSED_INTERRUPTED": 2,
+        "PAUSED_PENDING_RELAY": 3,
+        "PAUSED_UNSTARTED": 4,
     }
+    # 卡住欄位優先顯示安全閘門與已觸發 STALLED_LOOP 的死迴圈對話，避免被一般待續跑對話淹沒
     blocked = sorted(
         (it for it in items if it.category in blocked_order),
-        key=lambda it: (blocked_order[it.category], -it.update_epoch),
+        key=lambda it: (
+            0
+            if it.category == "BLOCKED_GATE"
+            else (1 if getattr(it, "stalled_loop", False) is True else blocked_order[it.category]),
+            -it.update_epoch,
+        ),
     )
     return running, review, blocked
 
@@ -1590,12 +1628,19 @@ def _build_mobile_resume_commands(
     *,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> List[str]:
-    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     if not _is_single_line_script_cmd(script_cmd):
         return ["⚡ 指令路徑含控制字元，已略過自動指令"]
 
-    auto_resumable = [it for it in blocked if it.category in AUTO_RESUMABLE_STATES]
+    # 將已觸發 STALLED_LOOP 的目標從一般一鍵批次續跑拆出，避免只剩死迴圈時給出實際續跑 0 筆的無效指令
+    auto_resumable = [
+        it for it in blocked if it.category in AUTO_RESUMABLE_STATES and not rcb.is_stalled_loop(it, max_retries=max_retries)
+    ]
+    stalled = [
+        it for it in blocked if it.category in AUTO_RESUMABLE_STATES and rcb.is_stalled_loop(it, max_retries=max_retries)
+    ]
     gated = [it for it in blocked if it.category == "BLOCKED_GATE"]
     waiting = [it for it in review if it.category == "WAITING_USER"]
 
@@ -1610,11 +1655,21 @@ def _build_mobile_resume_commands(
         cmds = [f"⚡ 續跑卡住：{_md_inline_code(f'{script_cmd} --resume{scope_suffix}')}"]
         if gated:
             cmds.append(_session_cmd("閘門續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"'))
+        elif stalled:
+            cmds.append(_session_cmd("解鎖死迴圈", stalled[0].cid, '--allow-stalled-loop --prompt "<排除環境問題後重試>"'))
         elif waiting:
             cmds.append(_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"'))
         return cmds
     if gated:
-        return [_session_cmd("授權續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"')]
+        cmds = [_session_cmd("授權續修", gated[0].cid, '--cross-vendor-review --prompt "繼續修"')]
+        if stalled:
+            cmds.append(_session_cmd("解鎖死迴圈", stalled[0].cid, '--allow-stalled-loop --prompt "<排除環境問題後重試>"'))
+        return cmds
+    if stalled:
+        cmds = [_session_cmd("解鎖死迴圈", stalled[0].cid, '--allow-stalled-loop --prompt "<排除環境問題後重試>"')]
+        if waiting:
+            cmds.append(_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"'))
+        return cmds
     if waiting:
         return [_session_cmd("拍板續跑", waiting[0].cid, '--prompt "<決策>"')]
     return [_build_mobile_refresh_line(script_cmd, scope_suffix, note="（目前無需續跑）")]
@@ -1629,6 +1684,7 @@ def format_mobile_brief(
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> str:
     """輸出 <=15 行的手機極簡戰報，依預算保留進行中／待驗收／卡住三欄與底部一鍵續跑指令。"""
     resolved_cmd = DEFAULT_MOBILE_SCRIPT_CMD if script_cmd is None else script_cmd
@@ -1639,6 +1695,7 @@ def format_mobile_brief(
         resolved_cmd,
         limit=limit,
         max_age_hours=max_age_hours,
+        max_retries=max_retries,
     )
 
     # 先扣掉表頭、三個區段標題與底部續跑指令的固定行數，確保一鍵指令絕不會被截斷
@@ -1703,7 +1760,10 @@ def format_mobile_brief(
         else:
             lines.append(f"{icon} {label} ({len(bucket)})")
         for it in bucket[:shown]:
-            tag = _MOBILE_STATUS_TAGS.get(it.category, _sanitize_mobile_text(it.category, 12))
+            if rcb.is_stalled_loop(it, max_retries=max_retries):
+                tag = f"死迴圈↻{rcb.get_retry_depth(it)}"
+            else:
+                tag = _MOBILE_STATUS_TAGS.get(it.category, _sanitize_mobile_text(it.category, 12))
             proj = _sanitize_mobile_text(it.project_name, 12)
             title = _sanitize_mobile_text(it.title, 24)
             cid_md = _format_mobile_cid_display(it.cid)
@@ -1718,21 +1778,32 @@ def format_mobile_resume_results(
     results: List[Dict[str, Any]],
     elapsed_ms: float,
     *,
+    skipped: Optional[Sequence[Dict[str, Any]]] = None,
     dry_run: bool = False,
     max_lines: int = MOBILE_BRIEF_MAX_LINES,
     script_cmd: Optional[str] = None,
     limit: int = DEFAULT_SCAN_LIMIT,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    max_retries: int = rcb.DEFAULT_MAX_RETRIES,
 ) -> str:
-    """輸出 <=15 行的手機極簡續跑結果，失敗項目排最前確保錯誤訊息絕不被截斷。"""
+    """輸出 <=15 行的手機極簡續跑結果，依 FAIL > SKIP > OK 優先排序，確保錯誤與斷路器攔截原因不被截斷。"""
     resolved_cmd = DEFAULT_MOBILE_SCRIPT_CMD if script_cmd is None else script_cmd
-    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours)
+    scope_suffix = _format_scope_args(limit=limit, max_age_hours=max_age_hours, max_retries=max_retries)
     ok_cnt = sum(1 for r in results if r.get("ok"))
     fail_cnt = len(results) - ok_cnt
+    skip_list = list(skipped or ())
+    skip_cnt = len(skip_list)
     mode_tag = "DRY-RUN " if dry_run else ""
+    skip_summary = f"｜略過 {skip_cnt}" if skip_cnt > 0 else ""
 
-    ordered = sorted(results, key=lambda r: 0 if not r.get("ok") else 1)
-    header = f"📡 {mode_tag}續跑結果 ({elapsed_ms:.0f}ms)｜成功 {ok_cnt}｜失敗 {fail_cnt}"
+    entries: List[Tuple[int, str, Dict[str, Any]]] = []
+    for r in results:
+        entries.append((0 if not r.get("ok") else 2, "result", r))
+    for sk in skip_list:
+        entries.append((1, "skip", sk))
+    ordered = sorted(entries, key=lambda pair: pair[0])
+
+    header = f"📡 {mode_tag}續跑結果 ({elapsed_ms:.0f}ms)｜成功 {ok_cnt}｜失敗 {fail_cnt}{skip_summary}"
     refresh_line = _build_mobile_refresh_line(resolved_cmd, scope_suffix)
     if max_lines <= 1:
         return _enforce_mobile_line_cap([header], max_lines)
@@ -1747,20 +1818,27 @@ def format_mobile_resume_results(
         visible = ordered
 
     lines = [header]
-    for r in visible:
-        cid_md = _format_mobile_cid_display(str(r.get("source_cid") or ""))
-        proj = _sanitize_mobile_text(str(r.get("project") or ""), 12)
-        if r.get("ok"):
-            scid = str(r.get("spawned_cid") or "")
-            stitle = _sanitize_mobile_text(str(r.get("spawned_title") or r.get("title") or ""), 20)
+    for _, kind, rec in visible:
+        if kind == "skip":
+            cid_md = _format_mobile_cid_display(str(rec.get("cid") or ""))
+            proj = _sanitize_mobile_text(str(rec.get("project") or ""), 12)
+            sk_code = _sanitize_mobile_text(str(rec.get("skipped_reason") or "SKIPPED"), 24)
+            sk_reason = _sanitize_mobile_text(str(rec.get("reason") or rec.get("title") or ""), 24)
+            lines.append(f"- {cid_md} [SKIP:{sk_code}] {proj}｜{sk_reason}")
+            continue
+        cid_md = _format_mobile_cid_display(str(rec.get("source_cid") or ""))
+        proj = _sanitize_mobile_text(str(rec.get("project") or ""), 12)
+        if rec.get("ok"):
+            scid = str(rec.get("spawned_cid") or "")
+            stitle = _sanitize_mobile_text(str(rec.get("spawned_title") or rec.get("title") or ""), 20)
             if scid and scid != "(dry-run)":
                 link = f"[{stitle}](conversation://{_sanitize_conversation_uri(scid)})"
             else:
                 link = stitle
-            via = _sanitize_mobile_text(str(r.get("via") or ""), 16)
+            via = _sanitize_mobile_text(str(rec.get("via") or ""), 16)
             lines.append(f"- {cid_md} [OK] {proj}｜{link} ({via})")
         else:
-            err = _sanitize_mobile_text(str(r.get("error") or "unknown error"), 28)
+            err = _sanitize_mobile_text(str(rec.get("error") or "unknown error"), 28)
             lines.append(f"- {cid_md} [FAIL] {proj}｜{err}")
     if truncated > 0:
         lines.append(f"… 另有 {truncated} 筆已省略")
@@ -1817,6 +1895,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--limit", type=int, default=DEFAULT_SCAN_LIMIT, help="Max conversations to fetch (default: 80).")
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Only inspect sessions updated within N hours (default: 72).")
     parser.add_argument("--dry-run", action="store_true", help="Preview resume actions without creating conversations.")
+    parser.add_argument("--max-retries", default=str(rcb.DEFAULT_MAX_RETRIES), help="Max consecutive unprogressed auto-resumes before STALLED_LOOP trips (default: 3; 0 disables).")
+    parser.add_argument("--allow-stalled-loop", action="store_true", help="Override STALLED_LOOP retry budget when paired with explicit --cid.")
     parser.add_argument("--allow-worktree-collision", action="store_true", help="Override worktree collision guard during --resume.")
     parser.add_argument("--dispatch-cooldown-sec", type=float, default=30.0, help="Per-source dispatch lock cooldown seconds (default: 30).")
     parser.add_argument("--enrich", action="store_true", help="Opt-in read-only probe for git freshness, Compaction Guard .state-v4, and drift.")
@@ -1824,10 +1904,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--export-svg", default="", help="Write dark-mode fleet overview SVG card to PATH.")
     parser.add_argument("--mobile", action="store_true", help="Output a compact <=15-line mobile status brief with one-click resume command.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(rcb.normalize_max_retries_argv(argv, sys.argv[1:]))
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    try:
+        max_retries_val = rcb.validate_max_retries(args.max_retries)
+    except rcb.InvalidMaxRetriesError as exc:
+        err_detail = str(exc)
         if args.json:
             print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
         else:
@@ -1864,6 +1954,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         items, stats = audit_sessions(
             limit=args.limit,
             max_age_hours=args.max_age_hours,
+            max_retries=max_retries_val,
             extra_running_out=running_subagents,
         )
     except LoopbackRpcError as exc:
@@ -1873,6 +1964,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
         return 3
+
+    for it in items:
+        if isinstance(it, SessionAuditItem):
+            it.stalled_loop = rcb.is_stalled_loop(it, max_retries=max_retries_val)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if args.enrich or args.with_reviewlatch:
@@ -1910,6 +2005,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "reason": it.reason,
                     "step_count": it.step_count,
                     "model": it.model,
+                    "retry_depth": rcb.get_retry_depth(it),
+                    "stalled_loop": rcb.is_stalled_loop(it, max_retries=max_retries_val),
+                    "circuit_breaker": "STALLED_LOOP" if rcb.is_stalled_loop(it, max_retries=max_retries_val) else "CLOSED",
                     "worktree_conflicts": it.worktree_conflicts or conflicts_fallback.get(it.cid, []),
                 }
                 if it.enrichment:
@@ -1930,6 +2028,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
             print(json.dumps(out_obj, ensure_ascii=False, indent=2))
         elif args.mobile:
@@ -1940,6 +2039,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
             )
         else:
@@ -1964,13 +2064,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [AMBIGUOUS_CID]: {exc}", file=sys.stderr)
         return 2
 
+    distinct_cids = {str(c).strip().lower() for c in args.cid if str(c).strip()}
+    has_explicit_cid = bool(distinct_cids)
+    # --allow-stalled-loop 僅授權單一明確 --cid 單點覆寫；傳入多組 --cid 時不得連坐解鎖多筆死迴圈（含鎖內單筆重驗）
+    single_explicit_cid = len(distinct_cids) == 1 and len(raw_targets) == 1
+    # 先過濾超過重試預算之死迴圈目標，避免已遭斷路器攔截的對話假性觸發同 worktree 共享衝突而阻塞其他健康目標
+    budget_targets, skipped_stalled = rcb.filter_stalled_loops(
+        raw_targets,
+        max_retries=max_retries_val,
+        explicit_cid_mode=single_explicit_cid,
+        allow_stalled_loop=args.allow_stalled_loop,
+    )
     targets, skipped_collisions = rg.detect_worktree_collisions(
         items + running_subagents,
-        raw_targets,
-        explicit_cid_mode=bool(args.cid),
+        budget_targets,
+        explicit_cid_mode=has_explicit_cid,
         allow_collision=args.allow_worktree_collision,
     )
-    if not targets and not skipped_collisions:
+    pre_skipped = list(skipped_stalled) + list(skipped_collisions)
+    if not targets and not pre_skipped:
         msg: Dict[str, Any] = {
             "ok": True,
             "elapsed_ms": round(elapsed_ms, 1),
@@ -1986,6 +2098,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
             print(json.dumps(msg, ensure_ascii=False, indent=2))
         elif args.mobile:
@@ -1996,6 +2109,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elapsed_ms,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
+                    max_retries=max_retries_val,
                 )
             )
         else:
@@ -2051,6 +2165,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         live_items, _ = audit_sessions(
                             limit=args.limit,
                             max_age_hours=args.max_age_hours,
+                            max_retries=max_retries_val,
                             extra_running_out=live_running_subagents,
                         )
                     except LoopbackRpcError as exc:
@@ -2107,10 +2222,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "skipped_reason": "STATE_CHANGED",
                             "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件",
                         }
+                    reval_budget_ok, reval_stalled = rcb.filter_stalled_loops(
+                        [live_item],
+                        max_retries=max_retries_val,
+                        explicit_cid_mode=single_explicit_cid,
+                        allow_stalled_loop=args.allow_stalled_loop,
+                    )
+                    if not reval_budget_ok:
+                        sk = reval_stalled[0]
+                        sk["_skipped"] = True
+                        return sk
                     reval_allowed, reval_skipped = rg.detect_worktree_collisions(
                         live_items + live_running_subagents,
                         [live_item],
-                        explicit_cid_mode=bool(args.cid),
+                        explicit_cid_mode=has_explicit_cid,
                         allow_collision=args.allow_worktree_collision,
                     )
                     if not reval_allowed:
@@ -2169,7 +2294,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         }
                     )
 
-    all_skipped = list(skipped_collisions) + lock_skipped
+    all_skipped = pre_skipped + lock_skipped
     total_ms = (time.perf_counter() - t0) * 1000.0
     all_ok = all(r.get("ok") for r in results)
     if args.json:
@@ -2185,9 +2310,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_resume["mobile_brief"] = format_mobile_resume_results(
                 results,
                 total_ms,
+                skipped=all_skipped,
                 dry_run=args.dry_run,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
+                max_retries=max_retries_val,
             )
         print(json.dumps(out_resume, ensure_ascii=False, indent=2))
     elif args.mobile:
@@ -2195,9 +2322,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             format_mobile_resume_results(
                 results,
                 total_ms,
+                skipped=all_skipped,
                 dry_run=args.dry_run,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
+                max_retries=max_retries_val,
             )
         )
     else:
