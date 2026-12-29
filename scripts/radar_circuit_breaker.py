@@ -62,11 +62,34 @@ class InvalidMaxRetriesError(ValueError):
     """--max-retries 非有限值、負數或非整數時拋出，供 CLI 統一轉為 exit code 2 (INVALID_ARGS)。"""
 
 
+_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "--archive-after-stop",
+        "--verify-child",
+        "--cid",
+        "--prompt",
+        "--model",
+        "--limit",
+        "--max-age-hours",
+        "--max-resume",
+        "--max-workers",
+        "--stagger-ms",
+        "--dispatch-cooldown-sec",
+        "--export-svg",
+        "--watch",
+        "--max-iterations",
+        "--stats-days",
+        "--explain",
+    }
+)
+
+
 def normalize_max_retries_argv(argv: Optional[Sequence[str]], default_argv: Optional[Sequence[str]] = None) -> List[str]:
     """
     將 `--max-retries -inf` / `-nan` / `-1` 預先合併為 `--max-retries=<val>`。
     原因：Python argparse 預設會把 `-inf` 等非純數字負號參數誤判為未知短旗標並直接拋出 SystemExit，
-    預先綁定可確保所有負數與非有限值都能統一進入 INVALID_ARGS（含 --json 結構化錯誤）回傳 exit code 2。
+    預先綁定可確保所有負數與非有限值都能統一進入 INVALID_ARGS（含 --json 結構化錯誤）回傳 exit code 2；
+    同時略過其他帶值旗標，避免 `--explain --max-retries` 等查詢字串被誤改寫。
     """
     tokens = list(default_argv if argv is None else argv)
     out: List[str] = []
@@ -76,6 +99,14 @@ def normalize_max_retries_argv(argv: Optional[Sequence[str]], default_argv: Opti
         if tok == "--":
             out.extend(tokens[idx:])
             break
+        if tok in _OTHER_VALUE_FLAGS:
+            out.append(tok)
+            if idx + 1 < len(tokens):
+                out.append(tokens[idx + 1])
+                idx += 2
+                continue
+            idx += 1
+            continue
         if tok == "--max-retries" and idx + 1 < len(tokens):
             nxt = tokens[idx + 1]
             if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":

@@ -620,6 +620,7 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--export-svg",
         "--watch",
         "--max-iterations",
+        "--explain",
     }
 )
 

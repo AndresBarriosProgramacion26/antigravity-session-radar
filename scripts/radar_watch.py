@@ -66,6 +66,8 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--max-retries",
         "--dispatch-cooldown-sec",
         "--export-svg",
+        "--stats-days",
+        "--explain",
     }
 )
 

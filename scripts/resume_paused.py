@@ -27,6 +27,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import radar_circuit_breaker as rcb  # noqa: E402
 import radar_enrich as re_enrich  # noqa: E402
+import radar_explain as rx  # noqa: E402
 import radar_guardrails as rg  # noqa: E402
 import radar_rpc  # noqa: E402
 import radar_scheduler as rs  # noqa: E402
@@ -1938,10 +1939,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-iterations", default=None, metavar="INT", help="Max polling iterations for --watch (default: 0 = until SIGINT).")
     parser.add_argument("--stats", action="store_true", help="Summarize privacy-safe local operational telemetry.")
     parser.add_argument("--stats-days", default="7.0", metavar="DAYS", help="Time window in days for --stats (default: 7.0).")
+    parser.add_argument("--explain", default=None, metavar="CID", help="Read-only deterministic rule trace for a conversation ID or prefix.")
+    parser.add_argument("--tree", action="store_true", help="Read-only ASCII/Markdown DAG lineage forest visualizer.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    # 依序串聯 --stats-days、--max-retries 與 --watch/--max-iterations 負號參數正規化，確保 -inf/-1 不被 argparse 誤攔為短旗標
+    # 依序串聯 --stats-days、--max-retries、--watch/--max-iterations 與 --explain 負號參數正規化，確保 -inf/-1/-badcid 不被 argparse 誤攔為短旗標
     norm_argv = rt.normalize_cli_argv(argv)
     norm_argv = rw.normalize_watch_argv(rcb.normalize_max_retries_argv(norm_argv, norm_argv))
+    norm_argv = rx.normalize_explain_argv(norm_argv)
     args = parser.parse_args(norm_argv)
 
     if not math.isfinite(args.max_age_hours):
@@ -1975,10 +1979,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             or args.archive_after_stop
             or args.watch is not None
             or args.since_last
+            or args.explain is not None
+            or args.tree
         ):
             err_detail = (
                 "--stats cannot be combined with --resume, --archive-superseded, "
-                "--archive-after-stop, --watch, or --since-last."
+                "--archive-after-stop, --watch, --since-last, --explain, or --tree."
             )
             if args.json:
                 print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
@@ -2003,6 +2009,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     t0 = time.perf_counter()
+    # 唯讀診斷模式統一委派至 radar_explain，拒絕混用寫入／排程／統計旗標（含顯式帶預設值旗標）並將主檔衝突面降到最低
+    if args.explain is not None or args.tree:
+        return rx.run_diagnostic_cli(args, rp_mod=sys.modules[__name__], t0=t0, raw_argv=norm_argv)
     if args.archive_after_stop:
         res = archive_after_stop_worker(
             args.archive_after_stop,
